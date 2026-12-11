@@ -1,0 +1,6 @@
+PySide6>=6.8,<7
+
+# Runtime components outside pip:
+# - FFmpeg and FFprobe for analysis, cutting, joining, encoding and validation.
+# - VLC Media Player / LibVLC matching the app architecture for embedded live
+#   playback with audio. VLC 3.x is the primary compatibility target.

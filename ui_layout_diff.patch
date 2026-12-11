@@ -1,0 +1,759 @@
+diff --git a/baseline_ui_20260907/premium_app.py b/premium_app.py
+index f87b770..830e912 100644
+--- a/baseline_ui_20260907/premium_app.py
++++ b/premium_app.py
+@@ -7,7 +7,7 @@ from dataclasses import replace
+ from pathlib import Path
+ 
+ from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QTimer, Signal
+-from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut
++from PySide6.QtGui import QAction, QFontMetrics, QIcon, QKeySequence, QShortcut
+ from PySide6.QtWidgets import (
+     QAbstractItemView,
+     QApplication,
+@@ -28,6 +28,8 @@ from PySide6.QtWidgets import (
+     QSlider,
+     QSplitter,
+     QStatusBar,
++    QStyle,
++    QSizePolicy,
+     QTableWidget,
+     QTableWidgetItem,
+     QToolButton,
+@@ -54,6 +56,7 @@ from video_engine import (
+ 
+ APP_NAME = "VideoCut Joiner Premium"
+ APP_VERSION = "2.0"
++UI_LAYOUT_VERSION = 2
+ APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+ CONFIG_DIR = Path.home() / ".videocut_joiner_premium"
+ RECOVERY_FILE = CONFIG_DIR / "recovery.vcj.json"
+@@ -61,23 +64,28 @@ RECOVERY_FILE = CONFIG_DIR / "recovery.vcj.json"
+ 
+ STYLE = """
+ QMainWindow, QWidget { background: #080d15; color: #eef3fa; font-family: 'Segoe UI'; font-size: 10pt; }
++QLabel { background: transparent; }
++QWidget#transportDeck { background: transparent; }
++QCheckBox { background: transparent; }
++QCheckBox::indicator { width: 14px; height: 14px; border: 1px solid #52627a; border-radius: 3px; background: #0b121d; }
++QCheckBox::indicator:checked { background: #5b8cff; border-color: #82a9ff; }
+ QFrame#card { background: #111925; border: 1px solid #202d3e; border-radius: 10px; }
+ QFrame#toolbar { background: #0d141f; border-bottom: 1px solid #202d3e; }
+ QFrame#videoSurface { background: #020407; border: 1px solid #26364b; border-radius: 10px; }
+ QLabel#muted { color: #8999ae; }
+ QLabel#eyebrow { color: #73849a; font-size: 8pt; font-weight: 700; }
+-QLabel#title { font-size: 16pt; font-weight: 700; }
++QLabel#title { font-size: 14pt; font-weight: 700; }
+ QLabel#sectionTitle { font-size: 11pt; font-weight: 700; }
+ QLineEdit, QComboBox { background: #0b121d; border: 1px solid #2a394e; border-radius: 7px; padding: 7px 9px; selection-background-color: #416fdc; }
+ QLineEdit:focus, QComboBox:focus { border: 1px solid #6594ff; }
+-QPushButton, QToolButton { background: #192537; border: 1px solid #2a3a51; border-radius: 7px; padding: 7px 11px; color: #e8eef7; }
++QPushButton, QToolButton { background: #192537; border: 1px solid #2a3a51; border-radius: 7px; padding: 5px 8px; color: #e8eef7; }
+ QPushButton:hover, QToolButton:hover { background: #22324a; border-color: #3b5270; }
+ QPushButton:pressed, QToolButton:pressed { background: #2a3d59; }
+ QPushButton:disabled, QToolButton:disabled { color: #647389; background: #121a26; border-color: #1c2736; }
+ QPushButton#primary { background: #5b8cff; border-color: #6b98ff; color: #07101e; font-weight: 700; }
+ QPushButton#primary:hover { background: #74a0ff; }
+-QPushButton#inButton { background: #136348; border-color: #268565; color: #d9fff2; font-weight: 700; padding: 11px; }
+-QPushButton#outButton { background: #765817; border-color: #a07c2b; color: #fff4ca; font-weight: 700; padding: 11px; }
++QPushButton#inButton { background: #136348; border-color: #268565; color: #d9fff2; font-weight: 700; padding: 7px 8px; }
++QPushButton#outButton { background: #765817; border-color: #a07c2b; color: #fff4ca; font-weight: 700; padding: 7px 8px; }
+ QPushButton#danger { background: #3a202a; border-color: #65323f; color: #ffb3bd; }
+ QPushButton#segment { background: #0d1521; color: #93a2b7; border-radius: 6px; }
+ QPushButton#segment:checked { background: #294a7d; color: white; border-color: #4774b7; font-weight: 700; }
+@@ -106,6 +114,30 @@ class VideoSurface(QFrame):
+         super().mousePressEvent(event)
+ 
+ 
++class ElidedLabel(QLabel):
++    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
++        super().__init__(parent)
++        self.full_text = text
++        self.setToolTip(text)
++        self._update_elision()
++
++    def setFullText(self, text: str) -> None:
++        self.full_text = text
++        self.setToolTip(text)
++        self._update_elision()
++
++    def resizeEvent(self, event) -> None:
++        super().resizeEvent(event)
++        self._update_elision()
++
++    def _update_elision(self) -> None:
++        if not self.full_text:
++            super().setText("")
++            return
++        width = max(0, self.contentsRect().width())
++        super().setText(QFontMetrics(self.font()).elidedText(self.full_text, Qt.TextElideMode.ElideMiddle, width))
++
++
+ def card(parent: QWidget | None = None) -> QFrame:
+     frame = QFrame(parent)
+     frame.setObjectName("card")
+@@ -148,6 +180,8 @@ class PremiumMainWindow(QMainWindow):
+         self._frame_token = 0
+         self._suggestion_token = 0
+         self._closing = False
++        self._metadata_full_text = "No source loaded"
++        self._play_button_playing: bool | None = None
+ 
+         self.setStyleSheet(STYLE)
+         self._build_ui()
+@@ -186,18 +220,15 @@ class PremiumMainWindow(QMainWindow):
+         toolbar = QFrame()
+         toolbar.setObjectName("toolbar")
+         toolbar_layout = QHBoxLayout(toolbar)
+-        toolbar_layout.setContentsMargins(16, 10, 16, 10)
++        toolbar_layout.setContentsMargins(14, 7, 14, 7)
+         toolbar_layout.setSpacing(8)
+         brand = QVBoxLayout()
+         brand.setSpacing(0)
+         title = QLabel("VideoCut Joiner")
+         title.setObjectName("title")
+-        subtitle = QLabel("PREMIUM PRECISION EDITOR")
+-        subtitle.setObjectName("eyebrow")
+         brand.addWidget(title)
+-        brand.addWidget(subtitle)
+         toolbar_layout.addLayout(brand)
+-        toolbar_layout.addSpacing(12)
++        toolbar_layout.addSpacing(8)
+ 
+         self.source_field = QLineEdit()
+         self.source_field.setReadOnly(True)
+@@ -223,22 +254,23 @@ class PremiumMainWindow(QMainWindow):
+         root.addWidget(content, 1)
+ 
+         self.splitter = QSplitter(Qt.Orientation.Horizontal)
++        self.splitter.splitterMoved.connect(lambda *_args: self._update_metadata_label())
+         content_layout.addWidget(self.splitter, 1)
+ 
+         left = QWidget()
+         left_layout = QVBoxLayout(left)
+         left_layout.setContentsMargins(0, 0, 5, 0)
+         left_layout.setSpacing(9)
+-        left.setMinimumWidth(690)
++        left.setMinimumWidth(0)
+         self.splitter.addWidget(left)
+ 
+         viewer_card = card()
+         viewer_layout = QVBoxLayout(viewer_card)
+-        viewer_layout.setContentsMargins(8, 8, 8, 8)
+-        viewer_layout.setSpacing(6)
++        viewer_layout.setContentsMargins(8, 8, 8, 7)
++        viewer_layout.setSpacing(4)
+         self.video_surface = VideoSurface()
+         self.video_surface.setObjectName("videoSurface")
+-        self.video_surface.setMinimumHeight(320)
++        self.video_surface.setMinimumHeight(0)
+         video_layout = QVBoxLayout(self.video_surface)
+         video_layout.setContentsMargins(0, 0, 0, 0)
+         self.video_placeholder = QLabel("DROP A VIDEO HERE\n\nor choose Open video")
+@@ -249,32 +281,37 @@ class PremiumMainWindow(QMainWindow):
+         viewer_layout.addWidget(self.video_surface, 1)
+ 
+         meta_row = QHBoxLayout()
+-        self.metadata_label = QLabel("No source loaded")
++        self.metadata_label = ElidedLabel("No source loaded")
+         self.metadata_label.setObjectName("muted")
++        self.metadata_label.setMinimumWidth(0)
++        self.metadata_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+         meta_row.addWidget(self.metadata_label, 1)
+         self.position_label = QLabel("00:00:00.000")
+         self.position_label.setStyleSheet("font-family: Consolas; font-size: 11pt; color: #dce8fa;")
+         meta_row.addWidget(self.position_label)
+         viewer_layout.addLayout(meta_row)
+-        left_layout.addWidget(viewer_card, 5)
++        left_layout.addWidget(viewer_card, 1)
+ 
+         transport = card()
++        transport.setMaximumHeight(195)
+         transport_layout = QGridLayout(transport)
+-        transport_layout.setContentsMargins(10, 8, 10, 9)
+-        transport_layout.setHorizontalSpacing(10)
+-        transport_layout.setVerticalSpacing(7)
+-        transport_layout.setColumnMinimumWidth(0, 150)
++        transport_layout.setContentsMargins(8, 5, 8, 5)
++        transport_layout.setHorizontalSpacing(8)
++        transport_layout.setVerticalSpacing(5)
++        transport_layout.setColumnMinimumWidth(0, 128)
+         transport_layout.setColumnStretch(1, 1)
+-        transport_layout.setColumnMinimumWidth(2, 150)
++        transport_layout.setColumnMinimumWidth(2, 128)
+ 
+         # Preserve the compact side decks and the symmetric navigation layout
+         # from the previous build. These controls are deliberately grouped by
+         # editing task so the main mark/play actions stay easy to hit.
+         left_controls = QWidget()
++        left_controls.setObjectName("transportDeck")
++        left_controls.setFixedWidth(155)
+         left_controls_layout = QGridLayout(left_controls)
+         left_controls_layout.setContentsMargins(0, 0, 0, 0)
+         left_controls_layout.setHorizontalSpacing(7)
+-        left_controls_layout.setVerticalSpacing(5)
++        left_controls_layout.setVerticalSpacing(4)
+         position_title = QLabel("POSITION")
+         position_title.setObjectName("eyebrow")
+         left_controls_layout.addWidget(position_title, 0, 0)
+@@ -283,13 +320,14 @@ class PremiumMainWindow(QMainWindow):
+         volume_title.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+         left_controls_layout.addWidget(volume_title, 0, 1)
+         self.position_edit = QLineEdit("00:00:00.000")
++        self.position_edit.setFixedWidth(132)
+         self.position_edit.returnPressed.connect(self._position_entry_commit)
+         left_controls_layout.addWidget(self.position_edit, 1, 0)
+         self.volume_slider = QSlider(Qt.Orientation.Vertical)
+         self.volume_slider.setRange(0, 125)
+         self.volume_slider.setValue(80)
+-        self.volume_slider.setMinimumHeight(86)
+-        self.volume_slider.setMaximumHeight(106)
++        self.volume_slider.setMinimumHeight(62)
++        self.volume_slider.setMaximumHeight(78)
+         self.volume_slider.valueChanged.connect(self._volume_changed)
+         left_controls_layout.addWidget(self.volume_slider, 1, 1, 2, 1, Qt.AlignmentFlag.AlignHCenter)
+         rate_row = QHBoxLayout()
+@@ -311,101 +349,119 @@ class PremiumMainWindow(QMainWindow):
+         transport_layout.addWidget(left_controls, 0, 0)
+ 
+         navigation = QWidget()
++        navigation.setObjectName("transportDeck")
++        navigation.setFixedWidth(250)
+         navigation_layout = QVBoxLayout(navigation)
+         navigation_layout.setContentsMargins(0, 0, 0, 0)
+-        navigation_layout.setSpacing(7)
++        navigation_layout.setSpacing(3)
+ 
+         primary = QHBoxLayout()
+-        primary.setSpacing(7)
+-        self.set_in_button = QPushButton("SET IN   I")
++        primary.setContentsMargins(0, 0, 0, 0)
++        primary.setSpacing(5)
++        primary.addStretch(1)
++        self.set_in_button = QPushButton("IN  I")
+         self.set_in_button.setObjectName("inButton")
+-        self.set_in_button.setMinimumHeight(50)
++        self.set_in_button.setMinimumHeight(36)
++        self.set_in_button.setFixedWidth(92)
+         self.set_in_button.clicked.connect(self.set_in)
+-        primary.addWidget(self.set_in_button, 1)
+-        self.play_button = QPushButton("▶")
++        primary.addWidget(self.set_in_button)
++        self.play_button = QPushButton()
+         self.play_button.setObjectName("primary")
+-        self.play_button.setMinimumSize(58, 40)
+-        self.play_button.setMaximumWidth(72)
++        self.play_button.setMinimumSize(46, 34)
++        self.play_button.setMaximumWidth(56)
++        self.play_button.setIconSize(QSize(18, 18))
++        self._set_play_button(False)
++        self.play_button.setToolTip("Play or pause (Space)")
+         self.play_button.clicked.connect(self.toggle_playback)
+         primary.addWidget(self.play_button, 0, Qt.AlignmentFlag.AlignVCenter)
+-        self.set_out_button = QPushButton("SET OUT   O")
++        self.set_out_button = QPushButton("OUT  O")
+         self.set_out_button.setObjectName("outButton")
+-        self.set_out_button.setMinimumHeight(50)
++        self.set_out_button.setMinimumHeight(36)
++        self.set_out_button.setFixedWidth(92)
+         self.set_out_button.clicked.connect(self.set_out)
+-        primary.addWidget(self.set_out_button, 1)
++        primary.addWidget(self.set_out_button)
++        primary.addStretch(1)
+         navigation_layout.addLayout(primary)
+ 
+         jump_grid = QGridLayout()
+         jump_grid.setContentsMargins(0, 0, 0, 0)
+-        jump_grid.setHorizontalSpacing(7)
+-        jump_grid.setVerticalSpacing(6)
++        jump_grid.setHorizontalSpacing(5)
++        jump_grid.setVerticalSpacing(3)
+         for column in range(4):
+-            jump_grid.setColumnStretch(column, 1)
++            jump_grid.setColumnMinimumWidth(column, 58)
++        jump_grid.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+ 
+         self.jump_20_back_button = QToolButton()
+-        self.jump_20_back_button.setText("−20 sec")
+-        self.jump_20_back_button.setMinimumHeight(72)
++        self.jump_20_back_button.setText("−20s")
++        self.jump_20_back_button.setFixedSize(58, 26)
++        self.jump_20_back_button.setToolTip("Seek back 20 seconds")
+         self.jump_20_back_button.clicked.connect(lambda: self.seek_relative(-20.0))
+-        jump_grid.addWidget(self.jump_20_back_button, 0, 0, 2, 1)
++        jump_grid.addWidget(self.jump_20_back_button, 2, 1)
+         self.jump_back_button = QToolButton()
+-        self.jump_back_button.setText("−5 sec")
++        self.jump_back_button.setText("−5s")
++        self.jump_back_button.setFixedSize(58, 26)
+         self.jump_back_button.clicked.connect(lambda: self.seek_relative(-5.0))
+         jump_grid.addWidget(self.jump_back_button, 0, 1)
+         self.jump_forward_button = QToolButton()
+-        self.jump_forward_button.setText("+5 sec")
++        self.jump_forward_button.setText("+5s")
++        self.jump_forward_button.setFixedSize(58, 26)
+         self.jump_forward_button.clicked.connect(lambda: self.seek_relative(5.0))
+         jump_grid.addWidget(self.jump_forward_button, 0, 2)
+         self.jump_20_forward_button = QToolButton()
+-        self.jump_20_forward_button.setText("+20 sec")
+-        self.jump_20_forward_button.setMinimumHeight(72)
++        self.jump_20_forward_button.setText("+20s")
++        self.jump_20_forward_button.setFixedSize(58, 26)
++        self.jump_20_forward_button.setToolTip("Seek forward 20 seconds")
+         self.jump_20_forward_button.clicked.connect(lambda: self.seek_relative(20.0))
+-        jump_grid.addWidget(self.jump_20_forward_button, 0, 3, 2, 1)
++        jump_grid.addWidget(self.jump_20_forward_button, 2, 2)
+         self.jump_10_back_button = QToolButton()
+-        self.jump_10_back_button.setText("−10 sec")
++        self.jump_10_back_button.setText("−10s")
++        self.jump_10_back_button.setFixedSize(58, 26)
+         self.jump_10_back_button.clicked.connect(lambda: self.seek_relative(-10.0))
+         jump_grid.addWidget(self.jump_10_back_button, 1, 1)
+         self.jump_10_forward_button = QToolButton()
+-        self.jump_10_forward_button.setText("+10 sec")
++        self.jump_10_forward_button.setText("+10s")
++        self.jump_10_forward_button.setFixedSize(58, 26)
+         self.jump_10_forward_button.clicked.connect(lambda: self.seek_relative(10.0))
+         jump_grid.addWidget(self.jump_10_forward_button, 1, 2)
+         navigation_layout.addLayout(jump_grid)
+ 
+-        minute_row = QHBoxLayout()
+-        minute_row.setContentsMargins(0, 0, 0, 0)
+-        minute_row.setSpacing(7)
+         self.jump_minute_back_button = QToolButton()
+-        self.jump_minute_back_button.setText("−1 min")
+-        self.jump_minute_back_button.setMinimumHeight(36)
++        self.jump_minute_back_button.setText("−1m")
++        self.jump_minute_back_button.setFixedSize(58, 26)
+         self.jump_minute_back_button.clicked.connect(lambda: self.seek_relative(-60.0))
+-        minute_row.addWidget(self.jump_minute_back_button, 1)
++        jump_grid.addWidget(self.jump_minute_back_button, 2, 0)
+         self.jump_minute_forward_button = QToolButton()
+-        self.jump_minute_forward_button.setText("+1 min")
+-        self.jump_minute_forward_button.setMinimumHeight(36)
++        self.jump_minute_forward_button.setText("+1m")
++        self.jump_minute_forward_button.setFixedSize(58, 26)
+         self.jump_minute_forward_button.clicked.connect(lambda: self.seek_relative(60.0))
+-        minute_row.addWidget(self.jump_minute_forward_button, 1)
+-        navigation_layout.addLayout(minute_row)
++        jump_grid.addWidget(self.jump_minute_forward_button, 2, 3)
+         transport_layout.addWidget(navigation, 0, 1)
+ 
+         mark_controls = QWidget()
+-        mark_controls_layout = QVBoxLayout(mark_controls)
++        mark_controls.setObjectName("transportDeck")
++        mark_controls.setFixedWidth(170)
++        mark_controls_layout = QGridLayout(mark_controls)
+         mark_controls_layout.setContentsMargins(0, 0, 0, 0)
+-        mark_controls_layout.setSpacing(5)
+-        in_title = QLabel("IN TIME")
++        mark_controls_layout.setHorizontalSpacing(4)
++        mark_controls_layout.setVerticalSpacing(2)
++        in_title = QLabel("In")
+         in_title.setObjectName("eyebrow")
+-        mark_controls_layout.addWidget(in_title)
++        mark_controls_layout.addWidget(in_title, 0, 0)
+         self.in_edit = QLineEdit("00:00:00.000")
+-        mark_controls_layout.addWidget(self.in_edit)
+-        out_title = QLabel("OUT TIME")
++        self.in_edit.setFixedWidth(132)
++        mark_controls_layout.addWidget(self.in_edit, 0, 1)
++        out_title = QLabel("Out")
+         out_title.setObjectName("eyebrow")
+-        mark_controls_layout.addWidget(out_title)
++        mark_controls_layout.addWidget(out_title, 1, 0)
+         self.out_edit = QLineEdit("00:00:00.000")
+-        mark_controls_layout.addWidget(self.out_edit)
+-        self.add_range_button = QPushButton("Add range   A")
++        self.out_edit.setFixedWidth(132)
++        mark_controls_layout.addWidget(self.out_edit, 1, 1)
++        self.add_range_button = QPushButton("Add  A")
++        self.add_range_button.setFixedWidth(92)
++        self.add_range_button.setToolTip("Add the current In/Out range (A)")
+         self.add_range_button.clicked.connect(self.add_range)
+-        mark_controls_layout.addWidget(self.add_range_button)
+-        mark_controls_layout.addStretch(1)
++        mark_controls_layout.addWidget(self.add_range_button, 2, 1)
+         transport_layout.addWidget(mark_controls, 0, 2)
+-        left_layout.addWidget(transport)
+ 
+         timeline_card = card()
+         timeline_layout = QVBoxLayout(timeline_card)
+@@ -418,22 +474,27 @@ class PremiumMainWindow(QMainWindow):
+         timeline_tools.addWidget(label)
+         timeline_tools.addStretch(1)
+         self.frame_back_button = QToolButton()
+-        self.frame_back_button.setText("◀ frame")
++        self.frame_back_button.setText("Frame ‹")
++        self.frame_back_button.setToolTip("Previous frame")
+         self.frame_back_button.clicked.connect(lambda: self.frame_step(-1))
+         timeline_tools.addWidget(self.frame_back_button)
+         self.frame_forward_button = QToolButton()
+-        self.frame_forward_button.setText("frame ▶")
++        self.frame_forward_button.setText("›")
++        self.frame_forward_button.setToolTip("Next frame")
+         self.frame_forward_button.clicked.connect(lambda: self.frame_step(1))
+         timeline_tools.addWidget(self.frame_forward_button)
+         self.prev_scene_button = QToolButton()
+-        self.prev_scene_button.setText("◀ Scene")
++        self.prev_scene_button.setText("Scene ‹")
++        self.prev_scene_button.setToolTip("Previous scene")
+         self.prev_scene_button.clicked.connect(lambda: self.seek_scene(-1))
+         timeline_tools.addWidget(self.prev_scene_button)
+         self.next_scene_button = QToolButton()
+-        self.next_scene_button.setText("Scene ▶")
++        self.next_scene_button.setText("›")
++        self.next_scene_button.setToolTip("Next scene")
+         self.next_scene_button.clicked.connect(lambda: self.seek_scene(1))
+         timeline_tools.addWidget(self.next_scene_button)
+-        self.analyze_button = QPushButton("Analyze scenes / black")
++        self.analyze_button = QPushButton("Analyze")
++        self.analyze_button.setToolTip("Analyze scenes and black frames")
+         self.analyze_button.clicked.connect(self.analyze_suggestions)
+         timeline_tools.addWidget(self.analyze_button)
+         for text, seconds in (("10s", 10.0), ("30s", 30.0), ("2m", 120.0)):
+@@ -454,16 +515,16 @@ class PremiumMainWindow(QMainWindow):
+         self.timeline.rangeCreateRequested.connect(self._timeline_range_created)
+         self.timeline.viewChanged.connect(self._timeline_view_changed)
+         timeline_layout.addWidget(self.timeline)
+-        hint = QLabel("Ctrl+wheel: zoom  •  wheel: pan  •  Shift+drag: create range  •  drag range edges: trim")
+-        hint.setObjectName("muted")
+-        timeline_layout.addWidget(hint)
+-        left_layout.addWidget(timeline_card, 2)
++        self.timeline.setToolTip("Ctrl+wheel: zoom • wheel: pan • Shift+drag: create range • drag range edges: trim")
++        timeline_card.setMaximumHeight(180)
++        left_layout.addWidget(timeline_card, 0)
++        left_layout.addWidget(transport)
+ 
+         right = QWidget()
+         right_layout = QVBoxLayout(right)
+         right_layout.setContentsMargins(5, 0, 0, 0)
+         right_layout.setSpacing(9)
+-        right.setMinimumWidth(320)
++        right.setMinimumWidth(300)
+         self.splitter.addWidget(right)
+ 
+         mode_card = card()
+@@ -475,11 +536,13 @@ class PremiumMainWindow(QMainWindow):
+         mode_layout.addWidget(eyebrow)
+         mode_row = QHBoxLayout()
+         mode_row.setSpacing(4)
+-        self.remove_button = QPushButton("Remove marked parts")
++        self.remove_button = QPushButton("Remove")
++        self.remove_button.setToolTip("Remove the marked parts")
+         self.remove_button.setObjectName("segment")
+         self.remove_button.setCheckable(True)
+         self.remove_button.setChecked(True)
+-        self.keep_button = QPushButton("Keep marked parts")
++        self.keep_button = QPushButton("Keep")
++        self.keep_button.setToolTip("Keep only the marked parts")
+         self.keep_button.setObjectName("segment")
+         self.keep_button.setCheckable(True)
+         self.mode_group = QButtonGroup(self)
+@@ -553,6 +616,8 @@ class PremiumMainWindow(QMainWindow):
+         self.stream_table = QTableWidget(0, 4)
+         self.stream_table.setHorizontalHeaderLabels(["Type", "Codec", "Language", "Export"])
+         self.stream_table.verticalHeader().setVisible(False)
++        self.stream_table.verticalHeader().setDefaultSectionSize(24)
++        self.stream_table.verticalHeader().setMinimumSectionSize(24)
+         self.stream_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+         self.stream_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+         self.stream_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+@@ -574,18 +639,20 @@ class PremiumMainWindow(QMainWindow):
+         self.export_mode_combo = QComboBox()
+         self.export_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+         self.export_mode_combo.setMinimumContentsLength(16)
+-        self.export_mode_combo.addItem("Smart Auto", "Smart Auto")
+-        self.export_mode_combo.addItem("Fast Copy — keyframes", "Fast Copy (keyframes)")
+-        self.export_mode_combo.addItem("Frame Accurate — same codec", "Accurate Same-Format")
++        self.export_mode_combo.addItem("Smart", "Smart Auto")
++        self.export_mode_combo.addItem("Copy · keyframes", "Fast Copy (keyframes)")
++        self.export_mode_combo.addItem("Accurate", "Accurate Same-Format")
++        self.export_mode_combo.setToolTip("Smart chooses the safest export path; Copy uses keyframes; Accurate renders frame precisely.")
+         self.export_mode_combo.currentIndexChanged.connect(self._export_settings_changed)
+         form.addWidget(self.export_mode_combo, 0, 1, 1, 2)
+         form.addWidget(QLabel("Encoder"), 1, 0)
+         self.encoder_combo = QComboBox()
+         self.encoder_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+         self.encoder_combo.setMinimumContentsLength(16)
+-        self.encoder_combo.addItem("Auto — GPU preferred", "auto")
++        self.encoder_combo.addItem("Auto GPU", "auto")
+         self.encoder_combo.addItem("Software", "software")
+         self.encoder_combo.addItem("GPU preferred", "hardware")
++        self.encoder_combo.setToolTip("Choose automatic, software, or GPU-preferred encoding.")
+         self.encoder_combo.currentIndexChanged.connect(self._export_settings_changed)
+         form.addWidget(self.encoder_combo, 1, 1, 1, 2)
+         form.addWidget(QLabel("Output"), 2, 0)
+@@ -622,9 +689,9 @@ class PremiumMainWindow(QMainWindow):
+         right_layout.addWidget(export_card)
+ 
+         self.splitter.setChildrenCollapsible(False)
+-        self.splitter.setStretchFactor(0, 3)
+-        self.splitter.setStretchFactor(1, 1)
+-        self.splitter.setSizes([1030, 420])
++        self.splitter.setStretchFactor(0, 1)
++        self.splitter.setStretchFactor(1, 0)
++        self.splitter.setSizes([1030, 350])
+ 
+         status = QStatusBar()
+         self.setStatusBar(status)
+@@ -755,9 +822,8 @@ class PremiumMainWindow(QMainWindow):
+ 
+         vfr = "VFR" if media.is_vfr else f"{media.fps:.3f} fps"
+         audio = media.audio_codec.upper() if media.has_audio else "silent"
+-        self.metadata_label.setText(
+-            f"{media.video_codec.upper()} + {audio}   •   {media.width}×{media.height}   •   {vfr}   •   {format_time(media.duration)}"
+-        )
++        self._metadata_full_text = f"{media.video_codec.upper()} + {audio}   •   {media.width}×{media.height}   •   {vfr}   •   {format_time(media.duration)}"
++        self._update_metadata_label()
+         self.timeline.set_media_duration(media.duration, self.current_position)
+         self.timeline.set_markers(self.in_point, self.out_point)
+         self.seek_to(self.current_position)
+@@ -779,6 +845,15 @@ class PremiumMainWindow(QMainWindow):
+         self.job_label.setText("")
+         QMessageBox.critical(self, APP_NAME, message)
+ 
++    def _update_metadata_label(self) -> None:
++        if not hasattr(self, "metadata_label"):
++            return
++        self.metadata_label.setFullText(self._metadata_full_text)
++
++    def resizeEvent(self, event) -> None:
++        super().resizeEvent(event)
++        self._update_metadata_label()
++
+     def save_project(self) -> None:
+         if not self.media:
+             return
+@@ -842,7 +917,7 @@ class PremiumMainWindow(QMainWindow):
+             if not self.player.play():
+                 raise EmbeddedPlayerError("VLC could not begin playback")
+             self.video_placeholder.hide()
+-            self.play_button.setText("Loading…")
++            self.play_button.setToolTip("Loading playback…")
+             QTimer.singleShot(90, lambda: self._prime_player(0))
+         except (EmbeddedPlayerError, OSError) as exc:
+             self.player_error = str(exc)
+@@ -862,11 +937,24 @@ class PremiumMainWindow(QMainWindow):
+             self.player.pause(True)
+             self.player.set_volume(self.volume_slider.value())
+             self.player.set_rate(float(self.rate_combo.currentData()))
+-            self.play_button.setText("▶")
++            self._set_play_button(False)
+             self.status_label.setText("Playback ready")
+         except (EmbeddedPlayerError, OSError):
+             pass
+ 
++    def _set_play_button(self, playing: bool) -> None:
++        if self._play_button_playing is playing:
++            return
++        if not hasattr(self, "_play_icons"):
++            self._play_icons = {
++                False: self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay),
++                True: self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPause),
++            }
++        self.play_button.setText("")
++        self.play_button.setIcon(self._play_icons[playing])
++        self.play_button.setAccessibleName("Pause" if playing else "Play")
++        self._play_button_playing = playing
++
+     def toggle_playback(self) -> None:
+         if not self.media:
+             return
+@@ -878,7 +966,7 @@ class PremiumMainWindow(QMainWindow):
+             if self.player.is_playing():
+                 self.player.pause(True)
+                 self._sync_position_from_player()
+-                self.play_button.setText("▶")
++                self._set_play_button(False)
+                 return
+             if self.player.state() == 6:
+                 self.player.stop()
+@@ -890,7 +978,7 @@ class PremiumMainWindow(QMainWindow):
+                     self.seek_to(0.0)
+                 self.player.play()
+                 QTimer.singleShot(35, lambda: self.player and self.player.seek(self.current_position))
+-            self.play_button.setText("Ⅱ")
++            self._set_play_button(True)
+         except (EmbeddedPlayerError, OSError) as exc:
+             self.status_label.setText(str(exc))
+ 
+@@ -906,9 +994,9 @@ class PremiumMainWindow(QMainWindow):
+             value = self.player.get_time()
+             if value >= 0 and self.player.is_playing():
+                 self._set_position(value, seek_player=False)
+-                self.play_button.setText("Ⅱ")
++                self._set_play_button(True)
+             elif self.player.state() != 1:
+-                self.play_button.setText("▶")
++                self._set_play_button(False)
+         except (EmbeddedPlayerError, OSError):
+             pass
+ 
+@@ -1428,7 +1516,8 @@ class PremiumMainWindow(QMainWindow):
+             self._fit_window_to_available_screen()
+             QTimer.singleShot(0, self._fit_window_to_available_screen)
+         splitter = self.settings.value("splitter")
+-        if splitter:
++        layout_version = int(self.settings.value("ui_layout_version", 0) or 0)
++        if splitter and layout_version >= UI_LAYOUT_VERSION:
+             self.splitter.restoreState(splitter)
+         self.volume_slider.setValue(int(self.settings.value("volume", 80)))
+         self.auto_add_checkbox.setChecked(str(self.settings.value("auto_add", "true")).lower() != "false")
+@@ -1454,6 +1543,7 @@ class PremiumMainWindow(QMainWindow):
+     def _save_ui_settings(self) -> None:
+         self.settings.setValue("geometry", self.saveGeometry())
+         self.settings.setValue("splitter", self.splitter.saveState())
++        self.settings.setValue("ui_layout_version", UI_LAYOUT_VERSION)
+         self.settings.setValue("volume", self.volume_slider.value())
+         self.settings.setValue("auto_add", self.auto_add_checkbox.isChecked())
+ 
+diff --git a/baseline_ui_20260907/premium_timeline.py b/premium_timeline.py
+index dc9ac5a..9c62b32 100644
+--- a/baseline_ui_20260907/premium_timeline.py
++++ b/premium_timeline.py
+@@ -3,7 +3,7 @@ from __future__ import annotations
+ import math
+ from pathlib import Path
+ 
+-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
++from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+ from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+ from PySide6.QtWidgets import QWidget
+ 
+@@ -19,7 +19,7 @@ class PremiumTimeline(QWidget):
+ 
+     def __init__(self, parent=None) -> None:
+         super().__init__(parent)
+-        self.setMinimumHeight(190)
++        self.setMinimumHeight(0)
+         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+         self.setMouseTracking(True)
+ 
+@@ -46,6 +46,11 @@ class PremiumTimeline(QWidget):
+         self._selection_end: float | None = None
+         self._hover_time: float | None = None
+ 
++    def sizeHint(self) -> QSize:
++        if not self.duration:
++            return QSize(200, 8)
++        return QSize(200, 88 if (not self.thumbnail.isNull() or not self.waveform.isNull()) else 48)
++
+     def set_media_duration(self, duration: float, position: float = 0.0) -> None:
+         self.duration = max(0.0, float(duration))
+         self.position = min(max(0.0, float(position)), self.duration) if self.duration else 0.0
+@@ -53,6 +58,7 @@ class PremiumTimeline(QWidget):
+         self.view_end = min(self.duration, 120.0) if self.duration else 1.0
+         if self.duration and self.view_end - self.view_start < 5.0:
+             self.view_end = self.duration
++        self.updateGeometry()
+         self.update()
+         self.viewChanged.emit(self.view_start, self.view_end)
+ 
+@@ -86,6 +92,7 @@ class PremiumTimeline(QWidget):
+         self.thumbnail_start = float(start)
+         self.thumbnail_end = float(end)
+         self.waveform = QPixmap(waveform_path) if waveform_path and Path(waveform_path).exists() else QPixmap()
++        self.updateGeometry()
+         self.update()
+ 
+     def visible_range(self) -> tuple[float, float]:
+@@ -146,34 +153,40 @@ class PremiumTimeline(QWidget):
+         rect = QRectF(self.rect())
+         painter.fillRect(rect, QColor("#0a0f18"))
+ 
+-        thumb_rect = QRectF(0, 0, self.width(), 72)
+-        track_rect = QRectF(0, 76, self.width(), 58)
+-        wave_rect = QRectF(0, 136, self.width(), max(36, self.height() - 156))
+-        ruler_y = self.height() - 18
++        if not self.duration:
++            return
+ 
+-        if not self.thumbnail.isNull() and abs(self.thumbnail_start - self.view_start) < 0.05 and abs(self.thumbnail_end - self.view_end) < 0.05:
++        has_thumbnail = not self.thumbnail.isNull()
++        has_waveform = not self.waveform.isNull()
++        ruler_y = self.height() - 18
++        gap = 3
++        thumb_height = 18 if has_thumbnail else 0
++        track_top = thumb_height + gap if has_thumbnail else 0
++        track_height = min(26, max(18, ruler_y - track_top - gap - 18))
++        wave_top = track_top + track_height + gap
++        wave_height = max(0, ruler_y - wave_top - gap) if has_waveform else 0
++        thumb_rect = QRectF(0, 0, self.width(), thumb_height)
++        track_rect = QRectF(0, track_top, self.width(), track_height)
++        wave_rect = QRectF(0, wave_top, self.width(), wave_height)
++
++        if has_thumbnail and abs(self.thumbnail_start - self.view_start) < 0.05 and abs(self.thumbnail_end - self.view_end) < 0.05:
+             painter.setOpacity(0.78)
+             painter.drawPixmap(thumb_rect, self.thumbnail, QRectF(self.thumbnail.rect()))
+             painter.setOpacity(1.0)
+-        else:
++        elif has_thumbnail:
+             painter.fillRect(thumb_rect, QColor("#111a28"))
+ 
+         painter.fillRect(track_rect, QColor("#121c2a"))
+-        painter.fillRect(wave_rect, QColor("#0d1521"))
++        if has_waveform:
++            painter.fillRect(wave_rect, QColor("#0d1521"))
+ 
+-        if not self.waveform.isNull() and self.duration > 0:
++        if has_waveform and self.duration > 0:
+             source_x = self.view_start / self.duration * self.waveform.width()
+             source_w = self._span() / self.duration * self.waveform.width()
+             painter.setOpacity(0.34)
+             painter.drawPixmap(wave_rect, self.waveform, QRectF(source_x, 0, source_w, self.waveform.height()))
+             painter.setOpacity(1.0)
+ 
+-        if not self.duration:
+-            painter.setPen(QColor("#8d9bb0"))
+-            painter.setFont(QFont("Segoe UI", 10))
+-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Open or drop a video to begin")
+-            return
+-
+         for item in self.black_ranges:
+             if item.end < self.view_start or item.start > self.view_end:
+                 continue
+@@ -185,7 +198,7 @@ class PremiumTimeline(QWidget):
+             if self.view_start <= value <= self.view_end:
+                 x = self._x_for_time(value)
+                 painter.setPen(QPen(QColor("#7c8ba0"), 1, Qt.PenStyle.DotLine))
+-                painter.drawLine(QPointF(x, 72), QPointF(x, self.height() - 18))
++                painter.drawLine(QPointF(x, thumb_height), QPointF(x, ruler_y))
+ 
+         marked_color = QColor("#ef5d73") if self.remove_marked else QColor("#35d4a0")
+         for index, item in enumerate(self.ranges):
+@@ -218,7 +231,7 @@ class PremiumTimeline(QWidget):
+             if self.view_start <= value <= self.view_end:
+                 x = self._x_for_time(value)
+                 painter.setPen(QPen(QColor(color), 2))
+-                painter.drawLine(QPointF(x, 72), QPointF(x, self.height() - 18))
++                painter.drawLine(QPointF(x, thumb_height), QPointF(x, ruler_y))
+ 
+         if self.view_start <= self.position <= self.view_end:
+             x = self._x_for_time(self.position)
+@@ -233,7 +246,10 @@ class PremiumTimeline(QWidget):
+ 
+         tick_step = self._tick_step(self._span(), self.width())
+         first = math.ceil(self.view_start / tick_step) * tick_step
+-        painter.setFont(QFont("Segoe UI", 8))
++        tick_font = QFont("Segoe UI", 8)
++        painter.setFont(tick_font)
++        tick_metrics = painter.fontMetrics()
++        last_label_end = -1.0
+         value = first
+         while value <= self.view_end + tick_step * 0.01:
+             x = self._x_for_time(value)
+@@ -241,7 +257,12 @@ class PremiumTimeline(QWidget):
+             painter.drawLine(QPointF(x, ruler_y - 6), QPointF(x, ruler_y))
+             painter.setPen(QColor("#8695aa"))
+             label = format_time(value, with_ms=tick_step < 1.0)
+-            painter.drawText(QRectF(x + 4, ruler_y - 9, 110, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
++            label_width = tick_metrics.horizontalAdvance(label)
++            label_left = x + 4
++            label_right = label_left + label_width
++            if label_left >= last_label_end + 4 and label_right <= self.width() - 2:
++                painter.drawText(QRectF(label_left, ruler_y - 9, label_width, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
++                last_label_end = label_right
+             value += tick_step
+ 
+         if self._hover_time is not None:

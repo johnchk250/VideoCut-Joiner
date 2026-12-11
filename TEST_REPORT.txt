@@ -1,0 +1,119 @@
+VideoCut Joiner 1.3 validation report
+
+Local Windows validation, 2026-07-29
+- Python compilation: passed
+- Deferred TkDND drop test: passed
+- Embedded playback UI test: passed
+- Automatic Set Out range completion: passed
+- Range Undo/Redo: passed
+- 900x580 responsive GUI clipping/control test: passed
+- Large separated In/Play/Out target test: passed
+- 5s/10s/20s/1min navigation hierarchy test: passed
+- Vertical volume-slider test: passed
+- Compact icon-only Play/Pause control test: passed
+- Timeline and control density scaling test: passed
+- H.264 GOP-edge smart export: passed
+- H.264 accurate same-format export: passed
+- H.264 keyframe direct-copy export: passed
+- MPEG-2 GOP-edge smart export: passed
+- Silent H.264 smart export: passed
+- Portable PyInstaller build with FFmpeg, FFprobe and VLC: passed
+- Packaged executable launch smoke test: passed
+
+Earlier 1.2 validation details follow.
+
+Test environment
+- Linux, Python 3.13
+- FFmpeg / FFprobe available from PATH
+- Tkinter GUI tested under Xvfb
+- Fast regression encoder settings enabled with VCJ_TEST_FAST=1
+- LibVLC and a Windows Explorer desktop were not available in this container
+
+1. Python compilation
+- video_cut_joiner.py: passed
+- video_engine.py: passed
+- embedded_player.py: passed
+- file_drop.py: passed
+- self_test.py: passed
+- gui_smoke_test.py: passed
+- playback_ui_test.py: passed
+- drop_safety_test.py: passed
+
+2. Compact UI and navigation
+- Minimum test window: 980x650
+- Recursive mapped-widget clipping check: passed
+- Visible buttons: 24
+- No visible button collapsed below 30x20 pixels
+- −20 s and +20 s buttons: passed
+- −1 min and +1 min buttons: passed
+- Set In and Set Out remained visible beside playback controls
+- Range Delete, Merge, Clear and Analyze all remained visible
+- Idle progress panel hidden: passed
+- Busy progress panel shown: passed
+
+3. Embedded-playback UI integration
+- Deterministic in-memory player injected into the real Tk app
+- Play/Pause and live clock updates: passed
+- Set In/Set Out while playing: passed
+- Add range: passed
+- Same-panel seek/scrub routing: passed
+- Dropped path routing, including spaces: passed
+
+4. Drag/drop crash-path replacement
+- The ctypes Windows WNDPROC/WM_DROPFILES fallback was removed
+- Supported path: tkinterdnd2 / TkDND
+- The native drop callback only parses paths and schedules work through after_idle
+- Media probing/player loading does not occur inside the native drop callback
+- Deferred drop safety unit test: passed
+- Actual Explorer-to-app dropping still requires an on-device Windows acceptance test
+
+5. Background process visibility
+- Every application FFmpeg/FFprobe subprocess call uses a shared Windows helper
+- STARTF_USESHOWWINDOW + SW_HIDE are applied on Windows
+- CREATE_NO_WINDOW is applied on Windows
+- Covered operations: probe, keyframe scan, encoder scan, preview extraction, render, mux, full validation and boundary validation
+- Linux regression behavior remained unchanged
+- Actual no-flash visual confirmation still requires an on-device Windows acceptance test
+
+6. Export summary dialog
+- Output video name: present
+- Output folder: present
+- Duration: present
+- Container and video/audio codecs: present
+- File size: present
+- Export mode: present
+- Dialog construction/value test: passed
+
+7. H.264/AAC non-keyframe multi-cut — Smart Auto
+- Planned duration: 7.400 seconds
+- Selected path: GOP-Edge Smart Render
+- Actual duration: 7.402 seconds
+- Full decode, codec match and join-boundary checks: passed
+
+8. H.264/AAC non-keyframe multi-cut — Accurate Same-Format
+- Planned duration: 7.400 seconds
+- Actual duration: 7.402 seconds
+- Full decode, codec match and join-boundary checks: passed
+
+9. H.264/AAC keyframe-aligned edit — Smart Auto
+- Planned duration: 6.000 seconds
+- Selected path: Fast Copy
+- Actual duration: 6.005 seconds
+- Full decode and boundary checks: passed
+
+10. MPEG-2/MP2 non-keyframe multi-cut — Smart Auto
+- Planned duration: 5.100 seconds
+- Selected path: GOP-Edge Smart Render
+- Actual duration: 5.088 seconds
+- Full decode, codec match, duration and boundary checks: passed
+
+11. Silent H.264 non-keyframe multi-cut
+- Planned duration: 3.400 seconds
+- Actual duration: 3.375 seconds at 24 fps
+- Output remained silent
+- Full decode, codec match and boundary checks: passed
+
+12. Known validation boundary
+- A Windows executable was not cross-compiled in this Linux environment
+- Direct Windows LibVLC HWND playback, Explorer drag/drop and visual console-window suppression need final testing on the user's Windows machine
+- The source package and Windows PyInstaller configurations are included

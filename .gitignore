@@ -1,0 +1,22 @@
+﻿# PyInstaller builds, release binaries, test media & caches
+.venv/
+venv/
+.buildvenv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+release/
+ui_layout_checks/
+baseline_ui_*/
+*.exe
+*.zip
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

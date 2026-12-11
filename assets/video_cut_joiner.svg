@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">VideoCut Joiner app icon</title>
+  <desc id="desc">A blue film strip with a warm cut seam and a play symbol on a dark rounded square.</desc>
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#111f35"/>
+      <stop offset="1" stop-color="#080c14"/>
+    </linearGradient>
+    <linearGradient id="film" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#78a3ff"/>
+      <stop offset="1" stop-color="#3f68dc"/>
+    </linearGradient>
+  </defs>
+  <rect x="40" y="40" width="944" height="944" rx="224" fill="url(#background)"/>
+  <rect x="190" y="180" width="644" height="664" rx="124" fill="url(#film)"/>
+  <rect x="246" y="236" width="532" height="552" rx="72" fill="#101a2c"/>
+  <g fill="#101a2c">
+    <rect x="268" y="212" width="96" height="54" rx="20"/>
+    <rect x="464" y="212" width="96" height="54" rx="20"/>
+    <rect x="660" y="212" width="96" height="54" rx="20"/>
+    <rect x="268" y="758" width="96" height="54" rx="20"/>
+    <rect x="464" y="758" width="96" height="54" rx="20"/>
+    <rect x="660" y="758" width="96" height="54" rx="20"/>
+  </g>
+  <path d="M458 282 L566 390 L458 498 L566 606 L458 714" fill="none" stroke="#ffbf5b" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M438 384 L610 512 L438 640 Z" fill="#f7f9fc"/>
+  <path d="M438 384 L438 640 L610 512 Z" fill="#35d4a0" opacity="0.94"/>
+</svg>
