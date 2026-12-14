@@ -11,12 +11,14 @@ from pathlib import Path
 from typing import Callable, List, Optional, Sequence
 
 from keyword_scanner import (
+    ASR_MODELS,
     KeywordPresetSettings,
     OfflineSpeechScanner,
     SubtitleSource,
     WordItem,
     extract_subtitle_words,
     find_keyword_matches,
+    get_asr_model_spec,
     is_audio_non_english,
     list_subtitle_sources,
     parse_queries,
@@ -51,6 +53,7 @@ class KeywordScanResult:
     source_used: str = "speech"
     source_label: str = "Offline English Speech AI"
     keywords_searched: tuple[str, ...] = ()
+    words: tuple[WordItem, ...] = ()
 
 
 def default_keyword_project_path(video_path: str | Path) -> Path:
@@ -175,6 +178,7 @@ def run_keyword_video_scan(
             if progress_cb:
                 progress_cb(0.75, f"Indexed {len(words):,} words from {sub_source.label}")
         else:
+            asr_spec = get_asr_model_spec(settings.asr_model_tier)
             duration, words, from_cache = sc.transcribe_words(
                 vp,
                 ffmpeg_exe=ffmpeg_exe,
@@ -184,9 +188,13 @@ def run_keyword_video_scan(
                 wav_dest=wav_path,
                 force_rescan=force_rescan,
                 audio_stream_index=audio_stream_idx,
+                asr_tier=asr_spec.tier,
+                hotwords=settings.keywords if asr_spec.supports_hotwords else None,
+                hotword_boost=settings.hotword_boost,
+                preprocess_audio=settings.preprocess_audio,
             )
             source_used = "speech"
-            source_label = "Offline English Speech AI"
+            source_label = f"Offline Speech AI ({asr_spec.tier})"
 
         if duration_hint > 0:
             duration = duration_hint
@@ -260,6 +268,7 @@ def run_keyword_video_scan(
             source_used=source_used,
             source_label=source_label,
             keywords_searched=tuple(settings.keywords),
+            words=tuple(words),
         )
 
 
@@ -304,6 +313,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Disable silence-trough audio edge snapping",
     )
     parser.add_argument(
+        "--model",
+        choices=sorted(ASR_MODELS.keys()),
+        default=None,
+        help="Offline ASR quality tier: fast (Parakeet 110M), accurate (Parakeet TDT 0.6B), or hotwords (Zipformer boosted)",
+    )
+    parser.add_argument(
+        "--hotword-boost",
+        type=float,
+        default=None,
+        help="Hotword boosting score (0.5-6.0) when using --model hotwords (default: 2.0)",
+    )
+    parser.add_argument(
+        "--no-preprocess",
+        action="store_true",
+        help="Disable FFmpeg speech normalization/high-pass audio preprocessing before VAD",
+    )
+    parser.add_argument(
         "--export",
         action="store_true",
         help="Also export the trimmed keep-mode video immediately using FFmpeg Smart Auto",
@@ -324,6 +350,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         settings.fallback_buffer_sec = max(0.0, float(args.buffer))
     if args.no_snap:
         settings.silence_snap_ms = 0
+    if args.model:
+        settings.asr_model_tier = args.model
+    if args.hotword_boost is not None:
+        settings.hotword_boost = max(0.5, min(6.0, float(args.hotword_boost)))
+    if args.no_preprocess:
+        settings.preprocess_audio = False
     settings.auto_save_project = True
 
     videos = _iter_videos(Path(args.target))

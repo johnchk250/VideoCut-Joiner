@@ -11,15 +11,24 @@ import wave
 from pathlib import Path
 
 from auto_vcj import KeywordScanResult, build_project_from_clips, run_keyword_video_scan
+from benchmark_keywords import ExpectedKeywordHit, evaluate_benchmark_case
 from keyword_scanner import (
     ASR_DIR,
+    ASR_MODELS,
+    SPEECH_PREPROCESS_FILTER,
     KeywordPresetSettings,
     WordItem,
+    _speech_cache_path,
+    build_audio_extract_cmd,
     find_keyword_matches,
+    format_hotwords_text,
     load_speech_cache,
+    merge_overlapped_words,
     models_status,
     parse_queries,
     parse_srt_or_vtt_words,
+    plan_padded_vad_chunks,
+    refine_word_timestamps_with_audio,
     save_speech_cache,
     smart_match_word,
     tokens_to_words,
@@ -378,6 +387,17 @@ def test_gui_keyword_dialog_second_scan_and_section_selection() -> None:
             assert len(dlg.selected_clips()) == 1
             dlg._preview_row(0)
             assert abs(win.in_point - 1.0) < 0.01 and abs(win.out_point - 4.0) < 0.01
+            # Test ±0.25s boundary nudge buttons & Transcript Inspector
+            dlg.results_table.selectRow(0)
+            dlg.nudge_start_minus_btn.click()
+            dlg.nudge_end_plus_btn.click()
+            assert abs(dlg.selected_clips()[0].start - 0.75) < 0.01
+            assert abs(dlg.selected_clips()[0].end - 4.25) < 0.01
+            dlg.nudge_start_plus_btn.click()
+            dlg.nudge_end_minus_btn.click()
+            assert abs(dlg.selected_clips()[0].start - 1.0) < 0.01
+            assert abs(dlg.selected_clips()[0].end - 4.0) < 0.01
+            assert "First alpha sentence" in dlg.transcript_view.toPlainText()
 
             # Apply Scan #1 (keep dialog open for 2nd scan!)
             dlg.autosave_cb.setChecked(False)
@@ -442,8 +462,133 @@ def test_gui_keyword_dialog_second_scan_and_section_selection() -> None:
             app.processEvents()
 
 
+
+
+def test_native_durations_and_acoustic_timestamp_refinement() -> None:
+    # 1) Native TDT durations override the 0.32s heuristic cap
+    words = tokens_to_words(
+        ["▁important", "▁summary"],
+        [1.00, 2.10],
+        0.0,
+        3.0,
+        "important summary",
+        durations=[0.65, 0.55],
+    )
+    assert len(words) == 2
+    assert abs(words[0].start - 1.00) < 0.005
+    assert abs(words[0].end - 1.65) < 0.005
+    assert abs(words[1].end - 2.65) < 0.005
+
+    # 2) Acoustic envelope pulls late CTC onset backward & extends truncated tail
+    import numpy as np
+
+    sr = 16000
+    samples = np.zeros(int(sr * 2.0), dtype=np.float32)
+    t = np.arange(samples.size, dtype=np.float32) / float(sr)
+    # Speech energy active from 0.40s to 1.10s
+    active = (t >= 0.40) & (t <= 1.10)
+    samples[active] = 0.25 * np.sin(2.0 * math.pi * 300.0 * t[active])
+
+    # Simulated CTC drift: late start (0.50s) and early truncated end (0.82s)
+    drifted = [WordItem("important", "important", 0.50, 0.82)]
+    refined = refine_word_timestamps_with_audio(drifted, samples, sr, seg_start_sec=0.0)
+    assert refined[0].start < 0.44, f"Expected onset pulled back near 0.40s, got {refined[0].start}"
+    assert refined[0].end > 1.04, f"Expected tail extended near 1.10s, got {refined[0].end}"
+
+
+def test_asr_tiers_hotwords_and_cache_isolation() -> None:
+    assert set(ASR_MODELS.keys()) >= {"fast", "accurate", "hotwords"}
+    hw = format_hotwords_text(["Parakeet", "VideoCut Joiner", "parakeet"], boost=2.5)
+    assert hw.splitlines() == ["PARAKEET :2.50", "VIDEOCUT JOINER :2.50"]
+
+    cfg = KeywordPresetSettings(
+        keywords=["takeaway"],
+        asr_model_tier="hotwords",
+        hotword_boost=3.0,
+        preprocess_audio=False,
+    )
+    rt = KeywordPresetSettings.from_dict(cfg.to_dict())
+    assert rt.asr_model_tier == "hotwords"
+    assert abs(rt.hotword_boost - 3.0) < 1e-6
+    assert rt.preprocess_audio is False
+
+    with tempfile.TemporaryDirectory(prefix="vcj_tier_cache_") as td:
+        vid = Path(td) / "clip.mp4"
+        vid.write_bytes(b"0" * 128)
+        p_fast = _speech_cache_path(vid, asr_tier="fast")
+        p_acc = _speech_cache_path(vid, asr_tier="accurate")
+        p_hw1 = _speech_cache_path(vid, asr_tier="hotwords", hotwords=["alpha"])
+        p_hw2 = _speech_cache_path(vid, asr_tier="hotwords", hotwords=["beta"])
+        p_nopp = _speech_cache_path(vid, asr_tier="fast", preprocess_audio=False)
+        assert len({p_fast, p_acc, p_hw1, p_hw2, p_nopp}) == 5
+
+
+def test_audio_preprocess_and_padded_overlap_vad_chunks() -> None:
+    cmd_pp = build_audio_extract_cmd("ffmpeg", Path("in.mp4"), Path("out.wav"), preprocess_audio=True)
+    assert "-af" in cmd_pp and SPEECH_PREPROCESS_FILTER in cmd_pp
+    cmd_raw = build_audio_extract_cmd("ffmpeg", Path("in.mp4"), Path("out.wav"), preprocess_audio=False)
+    assert "-af" not in cmd_raw
+
+    sr = 16000
+    # 1) Single short segment gets ±0.25s context padding
+    chunks = plan_padded_vad_chunks([(16000, 32000)], total_samples=sr * 10, sr=sr, pad_sec=0.25)
+    assert len(chunks) == 1
+    assert chunks[0].start_sample == int(0.75 * sr)
+    assert chunks[0].end_sample == int(2.25 * sr)
+
+    # 2) Long 26s continuous speech splits into overlapping chunks without dropping/duplicating boundary words
+    long_chunks = plan_padded_vad_chunks(
+        [(0, 26 * sr)],
+        total_samples=26 * sr,
+        sr=sr,
+        pad_sec=0.25,
+        max_chunk_sec=18.0,
+        overlap_sec=2.0,
+    )
+    assert len(long_chunks) == 2
+    assert long_chunks[1].start_sample < long_chunks[0].end_sample
+    assert abs(long_chunks[0].keep_end_sec - long_chunks[1].keep_start_sec) < 1e-6
+
+    boundary_t = long_chunks[0].keep_end_sec
+    w_c0 = [
+        WordItem("before", "before", 5.0, 5.4),
+        WordItem("boundary", "boundary", boundary_t - 0.15, boundary_t + 0.05),
+        WordItem("after", "after", boundary_t + 0.20, boundary_t + 0.50),
+    ]
+    w_c1 = [
+        WordItem("boundary", "boundary", boundary_t - 0.12, boundary_t + 0.08),
+        WordItem("after", "after", boundary_t + 0.20, boundary_t + 0.50),
+        WordItem("tail", "tail", 22.0, 22.4),
+    ]
+    merged = merge_overlapped_words([(long_chunks[0], w_c0), (long_chunks[1], w_c1)])
+    assert [w.norm for w in merged] == ["before", "boundary", "after", "tail"]
+
+
+def test_benchmark_metrics_evaluation() -> None:
+    expected = [
+        ExpectedKeywordHit("important", 4.0, 4.5, clip_start=3.0, clip_end=6.0),
+        ExpectedKeywordHit("summary", 12.0, 12.6, clip_start=11.0, clip_end=14.0),
+    ]
+    clips = [
+        SentenceClip(3.1, 6.2, ("important",), ("important",), "This is important."),
+        SentenceClip(12.2, 13.8, ("summary",), ("summary",), "Quick summary."),  # clips start of keyword
+    ]
+    m = evaluate_benchmark_case("unit_case", expected, clips, duration_sec=20.0, elapsed_sec=2.0)
+    assert m.true_positives == 2
+    assert abs(m.precision - 1.0) < 1e-4
+    assert abs(m.recall - 1.0) < 1e-4
+    assert m.clipped_keyword_count == 1
+    assert abs(m.clipped_keyword_rate - 0.5) < 1e-4
+    assert abs((m.boundary_start_mae_ms or 0.0) - 650.0) < 1.0
+    assert abs(m.rtf - 0.1) < 1e-4
+
+
 def main() -> None:
     test_smart_matching()
+    test_native_durations_and_acoustic_timestamp_refinement()
+    test_asr_tiers_hotwords_and_cache_isolation()
+    test_audio_preprocess_and_padded_overlap_vad_chunks()
+    test_benchmark_metrics_evaluation()
     test_sentence_boundaries_and_2s_fallback()
     test_deduplication_and_merge()
     test_silence_trough_snapping()

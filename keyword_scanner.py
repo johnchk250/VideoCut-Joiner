@@ -27,6 +27,8 @@ SPEECH_CACHE_DIR = CONFIG_DIR / "cache" / "speech"
 SETTINGS_FILE = CONFIG_DIR / "keyword_settings.json"
 
 ASR_ID = "sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8"
+ASR_ACCURATE_ID = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+ASR_HOTWORDS_ID = "sherpa-onnx-zipformer-en-2023-06-26"
 PUNCT_ID = "sherpa-onnx-online-punct-en-2024-08-06"
 
 VAD_URLS = [
@@ -47,6 +49,135 @@ ASR_TOKENS = ASR_DIR / "tokens.txt"
 PUNCT_DIR = MODELS_DIR / PUNCT_ID
 PUNCT_MODEL = PUNCT_DIR / "model.int8.onnx"
 PUNCT_VOCAB = PUNCT_DIR / "bpe.vocab"
+
+
+@dataclass(frozen=True)
+class ASRModelSpec:
+    tier: str
+    model_id: str
+    kind: str  # "nemo_ctc" | "nemo_transducer" | "zipformer_transducer"
+    label: str
+    size_mb: int
+    urls: Tuple[str, ...]
+    feature_dim: int = 80
+    supports_hotwords: bool = False
+    native_punctuation: bool = False
+
+    @property
+    def model_dir(self) -> Path:
+        return MODELS_DIR / self.model_id
+
+
+ASR_MODELS: Dict[str, ASRModelSpec] = {
+    "fast": ASRModelSpec(
+        tier="fast",
+        model_id=ASR_ID,
+        kind="nemo_ctc",
+        label="Fast • Parakeet 110M CTC (~110 MB)",
+        size_mb=110,
+        urls=tuple(ASR_URLS),
+        feature_dim=80,
+        supports_hotwords=False,
+        native_punctuation=False,
+    ),
+    "accurate": ASRModelSpec(
+        tier="accurate",
+        model_id=ASR_ACCURATE_ID,
+        kind="nemo_transducer",
+        label="Accurate • Parakeet TDT 0.6B (~640 MB)",
+        size_mb=640,
+        urls=(f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{ASR_ACCURATE_ID}.tar.bz2",),
+        feature_dim=128,
+        supports_hotwords=False,
+        native_punctuation=True,
+    ),
+    "hotwords": ASRModelSpec(
+        tier="hotwords",
+        model_id=ASR_HOTWORDS_ID,
+        kind="zipformer_transducer",
+        label="Keyword-Boosted • Zipformer Hotwords (~295 MB)",
+        size_mb=295,
+        urls=(f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{ASR_HOTWORDS_ID}.tar.bz2",),
+        feature_dim=80,
+        supports_hotwords=True,
+        native_punctuation=False,
+    ),
+}
+
+
+def get_asr_model_spec(tier: str = "fast") -> ASRModelSpec:
+    key = str(tier or "fast").strip().lower()
+    return ASR_MODELS.get(key, ASR_MODELS["fast"])
+
+
+def _pick_onnx(model_dir: Path, prefix: str) -> Optional[Path]:
+    """Prefer int8 ONNX weights matching prefix, falling back to full-precision ONNX."""
+    if not model_dir.is_dir():
+        return None
+    int8_matches = sorted(model_dir.glob(f"{prefix}*.int8.onnx"))
+    if int8_matches:
+        return int8_matches[0]
+    all_matches = sorted(
+        f for f in model_dir.glob(f"{prefix}*.onnx") if not f.name.endswith(".int8.onnx")
+    )
+    return all_matches[0] if all_matches else None
+
+
+def _resolve_asr_files(spec: ASRModelSpec) -> Dict[str, Optional[Path]]:
+    d = spec.model_dir
+    tokens = d / "tokens.txt"
+    if spec.kind == "nemo_ctc":
+        model = d / "model.int8.onnx"
+        if not model.exists():
+            model = _pick_onnx(d, "model") or model
+        return {"model": model, "tokens": tokens}
+    encoder = _pick_onnx(d, "encoder")
+    decoder = _pick_onnx(d, "decoder")
+    joiner = _pick_onnx(d, "joiner")
+    bpe_vocab = d / "bpe.vocab"
+    if not bpe_vocab.exists():
+        vocabs = sorted(d.glob("*.vocab"))
+        bpe_vocab = vocabs[0] if vocabs else None
+    return {
+        "encoder": encoder,
+        "decoder": decoder,
+        "joiner": joiner,
+        "tokens": tokens,
+        "bpe_vocab": bpe_vocab,
+    }
+
+
+def _asr_files_ready(spec: ASRModelSpec) -> bool:
+    files = _resolve_asr_files(spec)
+    tokens = files.get("tokens")
+    if not tokens or not tokens.exists() or tokens.stat().st_size < 100:
+        return False
+    if spec.kind == "nemo_ctc":
+        m = files.get("model")
+        return bool(m and m.exists() and m.stat().st_size > 10_000_000)
+    enc, dec, joi = files.get("encoder"), files.get("decoder"), files.get("joiner")
+    return bool(
+        enc and enc.exists() and enc.stat().st_size > 10_000_000
+        and dec and dec.exists() and dec.stat().st_size > 100_000
+        and joi and joi.exists() and joi.stat().st_size > 100_000
+    )
+
+
+def format_hotwords_text(keywords: Sequence[str], boost: float = 2.0) -> str:
+    """Format normalized hotwords lines for sherpa-onnx BPE transducer biasing."""
+    lines: List[str] = []
+    seen: set[str] = set()
+    score = max(0.5, min(6.0, float(boost)))
+    for raw in keywords:
+        toks = norm_tokens(raw)
+        if not toks:
+            continue
+        phrase = " ".join(toks).upper()
+        if phrase in seen:
+            continue
+        seen.add(phrase)
+        lines.append(f"{phrase} :{score:.2f}")
+    return "\n".join(lines) + ("\n" if lines else "")
 
 _HOMO = (
     "to too two|no know|be bee|by buy bye|so sew sow|hi high|see sea|for four fore|one won|our hour|"
@@ -145,6 +276,9 @@ class KeywordPresetSettings:
     silence_snap_ms: int = 150
     auto_save_project: bool = True
     source_mode: str = "auto"
+    asr_model_tier: str = "fast"
+    hotword_boost: float = 2.0
+    preprocess_audio: bool = True
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -162,6 +296,9 @@ class KeywordPresetSettings:
         raw_source = str(payload.get("source_mode") or "auto").strip()
         if not raw_source:
             raw_source = "auto"
+        raw_tier = str(payload.get("asr_model_tier") or "fast").strip().lower()
+        if raw_tier not in ASR_MODELS:
+            raw_tier = "fast"
         return cls(
             keywords=keywords,
             smart_match=bool(payload.get("smart_match", True)),
@@ -174,6 +311,9 @@ class KeywordPresetSettings:
             silence_snap_ms=max(0, int(payload.get("silence_snap_ms", 150))),
             auto_save_project=bool(payload.get("auto_save_project", True)),
             source_mode=raw_source,
+            asr_model_tier=raw_tier,
+            hotword_boost=max(0.5, min(6.0, float(payload.get("hotword_boost", 2.0)))),
+            preprocess_audio=bool(payload.get("preprocess_audio", True)),
         )
 
     @classmethod
@@ -300,6 +440,8 @@ def tokens_to_words(
     s0: float,
     s1: float,
     text: str,
+    *,
+    durations: Optional[Sequence[float]] = None,
 ) -> List[WordItem]:
     dur = max(0.0, s1 - s0)
     if not tokens or not timestamps or len(tokens) != len(timestamps):
@@ -321,28 +463,43 @@ def tokens_to_words(
         return out
 
     tf = [float(t) for t in timestamps]
+    df: Optional[List[float]] = None
+    if durations is not None and len(durations) == len(tokens):
+        try:
+            cand = [max(0.0, float(d)) for d in durations]
+            if any(d > 0.0 for d in cand):
+                df = cand
+        except (TypeError, ValueError):
+            df = None
+
     off = 0.0 if (s0 > 1.0 and max(tf) > dur + 0.5 and min(tf) >= s0 - 0.5) else s0
     grouped: List[Tuple[str, float, float]] = []
     ct = ""
     cs: Optional[float] = None
     last_alnum_t = s0
     last_alnum_piece = ""
+    last_alnum_dur: Optional[float] = None
 
     def flush(next_boundary: float) -> None:
-        nonlocal ct, cs, last_alnum_t, last_alnum_piece
+        nonlocal ct, cs, last_alnum_t, last_alnum_piece, last_alnum_dur
         if ct and cs is not None:
             cap_end = min(next_boundary, s1) if s1 > s0 else next_boundary
-            est_dur = min(0.32, max(0.14, 0.05 * max(1, len(last_alnum_piece))))
-            est_end = last_alnum_t + est_dur
+            if last_alnum_dur is not None and last_alnum_dur > 0.0:
+                est_end = last_alnum_t + last_alnum_dur
+            else:
+                est_dur = min(0.32, max(0.14, 0.05 * max(1, len(last_alnum_piece))))
+                est_end = last_alnum_t + est_dur
             we = max(cs, min(cap_end, est_end))
             grouped.append((ct, cs, we))
         ct = ""
         cs = None
         last_alnum_t = s0
         last_alnum_piece = ""
+        last_alnum_dur = None
 
     for i, (tok, rt) in enumerate(zip(tokens, tf)):
         at = max(s0, min(s1 if s1 > s0 else rt + off, rt + off))
+        tok_dur = df[i] if df is not None else None
         piece = tok.lstrip(" \u2581")
         if not piece or re.fullmatch(r"[\-/—–]+", piece):
             flush(at)
@@ -354,12 +511,14 @@ def tokens_to_words(
             cs = at
             last_alnum_t = at
             last_alnum_piece = piece if has_alnum else ""
+            last_alnum_dur = tok_dur if has_alnum else None
         else:
             ct += piece
             if has_alnum:
                 last_alnum_t = at
                 last_alnum_piece = piece
-    flush(s1 if s1 > s0 else (last_alnum_t + 0.20))
+                last_alnum_dur = tok_dur
+    flush(s1 if s1 > s0 else (last_alnum_t + (last_alnum_dur or 0.20)))
 
     words: List[WordItem] = []
     for surf, ws, we in grouped:
@@ -376,6 +535,101 @@ def tokens_to_words(
                 words.append(WordItem(disp, norm, cursor, max(cursor, cursor + part_dur)))
             cursor += part_dur
     return words
+
+
+def refine_word_timestamps_with_audio(
+    words: Sequence[WordItem],
+    samples: Any,
+    sr: int,
+    seg_start_sec: float,
+    *,
+    max_onset_pull_sec: float = 0.14,
+    max_tail_extend_sec: float = 0.35,
+    frame_ms: int = 20,
+    hop_ms: int = 10,
+) -> List[WordItem]:
+    """Refine CTC/transducer word edges against the local RMS speech envelope.
+
+    CTC token spikes routinely fire 50-140ms after true acoustic word onset and
+    heuristic end caps truncate drawn-out final syllables. This walks backward
+    from each word start (up to max_onset_pull_sec) and forward from each word
+    end (up to max_tail_extend_sec) while frame RMS stays above the local noise
+    floor, without ever crossing neighboring words or segment bounds.
+    """
+    if not words or sr <= 0:
+        return list(words)
+    arr = np.asarray(samples, dtype=np.float32)
+    frame_len = max(1, int(sr * frame_ms / 1000.0))
+    hop_len = max(1, int(sr * hop_ms / 1000.0))
+    if arr.size < frame_len:
+        return list(words)
+
+    num_frames = 1 + (arr.size - frame_len) // hop_len
+    if num_frames < 3:
+        return list(words)
+
+    rms = np.empty(num_frames, dtype=np.float32)
+    for idx in range(num_frames):
+        off = idx * hop_len
+        win = arr[off : off + frame_len]
+        rms[idx] = float(np.sqrt(np.mean(win * win)))
+
+    noise_floor = float(np.percentile(rms, 15))
+    peak_rms = float(np.percentile(rms, 95))
+    dynamic = max(0.0, peak_rms - noise_floor)
+    if dynamic < 1e-4:
+        return list(words)
+
+    onset_thresh = noise_floor + max(0.004, 0.12 * dynamic)
+    tail_thresh = noise_floor + max(0.003, 0.09 * dynamic)
+    seg_end_sec = seg_start_sec + (arr.size / float(sr))
+
+    def _sec_to_frame(t: float) -> int:
+        rel = (t - seg_start_sec) * sr - (frame_len * 0.5)
+        return max(0, min(num_frames - 1, int(round(rel / hop_len))))
+
+    def _frame_to_sec(fi: int) -> float:
+        return seg_start_sec + (fi * hop_len + frame_len * 0.5) / float(sr)
+
+    refined = list(words)
+    n = len(refined)
+    for i, w in enumerate(refined):
+        prev_limit = refined[i - 1].end if i > 0 else seg_start_sec
+        next_limit = refined[i + 1].start if (i + 1) < n else seg_end_sec
+
+        # 1) Pull late CTC onset backward to actual acoustic start (if silent valley isn't reached first)
+        new_start = w.start
+        if max_onset_pull_sec > 0.0 and w.start > prev_limit + 0.01:
+            floor_t = max(seg_start_sec, prev_limit + 0.005, w.start - max_onset_pull_sec)
+            fi_start = _sec_to_frame(w.start)
+            fi_floor = _sec_to_frame(floor_t)
+            if rms[fi_start] >= onset_thresh:
+                cursor = fi_start
+                while cursor > fi_floor and rms[cursor - 1] >= onset_thresh:
+                    cursor -= 1
+                cand_start = max(floor_t, _frame_to_sec(cursor) - (frame_ms / 2000.0))
+                if cand_start < new_start:
+                    new_start = cand_start
+
+        # 2) Extend truncated word end forward through trailing syllable energy
+        new_end = w.end
+        if max_tail_extend_sec > 0.0 and next_limit > w.end + 0.01:
+            ceil_t = min(seg_end_sec, next_limit - 0.005, w.end + max_tail_extend_sec)
+            fi_end = _sec_to_frame(w.end)
+            fi_ceil = _sec_to_frame(ceil_t)
+            if rms[fi_end] >= tail_thresh:
+                cursor = fi_end
+                while cursor < fi_ceil and rms[cursor + 1] >= tail_thresh:
+                    cursor += 1
+                cand_end = min(ceil_t, _frame_to_sec(cursor) + (frame_ms / 2000.0))
+                if cand_end > new_end:
+                    new_end = cand_end
+
+        new_start = max(prev_limit, min(new_start, new_end))
+        new_end = min(next_limit, max(new_start, new_end))
+        refined[i] = WordItem(w.display, w.norm, round(new_start, 4), round(new_end, 4))
+
+    return refined
 
 
 def find_keyword_matches(
@@ -422,15 +676,17 @@ def find_keyword_matches(
     return matches
 
 
-def models_status(include_punctuation: bool = True) -> dict[str, bool]:
+def models_status(include_punctuation: bool = True, asr_tier: str = "fast") -> dict[str, bool]:
+    spec = get_asr_model_spec(asr_tier)
     vad_ok = VAD_PATH.exists() and VAD_PATH.stat().st_size > 100_000
-    asr_ok = ASR_MODEL.exists() and ASR_TOKENS.exists() and ASR_MODEL.stat().st_size > 10_000_000
+    asr_ok = _asr_files_ready(spec)
+    punct_needed = include_punctuation and not spec.native_punctuation
     punct_ok = PUNCT_MODEL.exists() and PUNCT_VOCAB.exists() and PUNCT_MODEL.stat().st_size > 1_000_000
     return {
         "vad": vad_ok,
         "asr": asr_ok,
         "punctuation": punct_ok,
-        "ready": vad_ok and asr_ok and (punct_ok or not include_punctuation),
+        "ready": vad_ok and asr_ok and (punct_ok or not punct_needed),
     }
 
 
@@ -487,10 +743,12 @@ def ensure_models_downloaded(
     include_punctuation: bool = True,
     cancel: Optional[threading.Event] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    asr_tier: str = "fast",
 ) -> None:
-    """Download offline English VAD, ASR, and Punctuation ONNX models once from GitHub Releases."""
+    """Download offline English VAD, ASR (selected tier), and Punctuation ONNX models once."""
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    status = models_status(include_punctuation=include_punctuation)
+    spec = get_asr_model_spec(asr_tier)
+    status = models_status(include_punctuation=include_punctuation, asr_tier=spec.tier)
     if status["ready"]:
         return
 
@@ -506,29 +764,29 @@ def ensure_models_downloaded(
         )
 
     if not status["asr"]:
-        arc = MODELS_DIR / f"{ASR_ID}.tar.bz2"
+        arc = MODELS_DIR / f"{spec.model_id}.tar.bz2"
         _download_file(
-            ASR_URLS,
+            spec.urls,
             arc,
-            "English speech model (~110 MB)",
+            f"{spec.label}",
             cancel=cancel,
             progress_cb=progress_cb,
             prog_start=0.05,
             prog_span=0.80,
         )
         if progress_cb:
-            progress_cb(0.86, "Extracting English speech model...")
-        shutil.rmtree(ASR_DIR, ignore_errors=True)
+            progress_cb(0.86, f"Extracting {spec.label}...")
+        shutil.rmtree(spec.model_dir, ignore_errors=True)
         with tarfile.open(arc, "r:bz2") as tf:
             try:
                 tf.extractall(path=MODELS_DIR, filter="data")
             except TypeError:
                 tf.extractall(path=MODELS_DIR)
         arc.unlink(missing_ok=True)
-        if not (ASR_MODEL.exists() and ASR_TOKENS.exists()):
-            raise RuntimeError("English speech model files are missing after extraction.")
+        if not _asr_files_ready(spec):
+            raise RuntimeError(f"Speech model files for '{spec.tier}' are missing after extraction.")
 
-    if include_punctuation and not status["punctuation"]:
+    if include_punctuation and not spec.native_punctuation and not status["punctuation"]:
         arc = MODELS_DIR / f"{PUNCT_ID}.tar.bz2"
         _download_file(
             PUNCT_URLS,
@@ -555,11 +813,35 @@ def ensure_models_downloaded(
         progress_cb(1.0, "Offline speech models ready")
 
 
-def _speech_cache_path(video_path: Path, audio_stream_index: Optional[int] = None) -> Path:
+def _hotwords_cache_tag(
+    spec: ASRModelSpec,
+    hotwords: Optional[Sequence[str]] = None,
+    hotword_boost: float = 2.0,
+) -> str:
+    if not spec.supports_hotwords or not hotwords:
+        return "nohw"
+    formatted = format_hotwords_text(hotwords, boost=hotword_boost)
+    if not formatted:
+        return "nohw"
+    return "hw_" + hashlib.md5(formatted.encode("utf-8")).hexdigest()[:10]
+
+
+def _speech_cache_path(
+    video_path: Path,
+    audio_stream_index: Optional[int] = None,
+    *,
+    asr_tier: str = "fast",
+    hotwords: Optional[Sequence[str]] = None,
+    hotword_boost: float = 2.0,
+    preprocess_audio: bool = True,
+) -> Path:
     st = video_path.stat()
+    spec = get_asr_model_spec(asr_tier)
     stream_tag = f"a{audio_stream_index}" if audio_stream_index is not None else "default"
+    hw_tag = _hotwords_cache_tag(spec, hotwords=hotwords, hotword_boost=hotword_boost)
+    pp_tag = "pp1" if preprocess_audio else "pp0"
     key = hashlib.md5(
-        f"{video_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{ASR_ID}|{stream_tag}|v5".encode()
+        f"{video_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{spec.model_id}|{stream_tag}|{hw_tag}|{pp_tag}|v6".encode()
     ).hexdigest()
     return SPEECH_CACHE_DIR / f"speech_{key}.json"
 
@@ -567,8 +849,20 @@ def _speech_cache_path(video_path: Path, audio_stream_index: Optional[int] = Non
 def load_speech_cache(
     video_path: Path,
     audio_stream_index: Optional[int] = None,
+    *,
+    asr_tier: str = "fast",
+    hotwords: Optional[Sequence[str]] = None,
+    hotword_boost: float = 2.0,
+    preprocess_audio: bool = True,
 ) -> Optional[Tuple[float, List[WordItem]]]:
-    cp = _speech_cache_path(video_path, audio_stream_index=audio_stream_index)
+    cp = _speech_cache_path(
+        video_path,
+        audio_stream_index=audio_stream_index,
+        asr_tier=asr_tier,
+        hotwords=hotwords,
+        hotword_boost=hotword_boost,
+        preprocess_audio=preprocess_audio,
+    )
     if not cp.exists():
         return None
     try:
@@ -593,12 +887,24 @@ def save_speech_cache(
     duration: float,
     words: Sequence[WordItem],
     audio_stream_index: Optional[int] = None,
+    *,
+    asr_tier: str = "fast",
+    hotwords: Optional[Sequence[str]] = None,
+    hotword_boost: float = 2.0,
+    preprocess_audio: bool = True,
 ) -> None:
     if duration <= 0 or not words:
         return
     try:
         SPEECH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cp = _speech_cache_path(video_path, audio_stream_index=audio_stream_index)
+        cp = _speech_cache_path(
+            video_path,
+            audio_stream_index=audio_stream_index,
+            asr_tier=asr_tier,
+            hotwords=hotwords,
+            hotword_boost=hotword_boost,
+            preprocess_audio=preprocess_audio,
+        )
         tmp = cp.with_suffix(".json.tmp")
         tmp.write_text(
             json.dumps(
@@ -937,22 +1243,17 @@ def extract_subtitle_words(
     return duration, words
 
 
-def extract_mono_wav(
+SPEECH_PREPROCESS_FILTER = "highpass=f=80,lowpass=f=7600,dynaudnorm=f=150:g=15:p=0.90:m=10"
+
+
+def build_audio_extract_cmd(
+    exe: str,
     video_path: Path,
     wav_path: Path,
-    ffmpeg_exe: Optional[str] = None,
-    cancel: Optional[threading.Event] = None,
+    *,
     audio_stream_index: Optional[int] = None,
-) -> float:
-    exe = ffmpeg_exe or shutil.which("ffmpeg")
-    if not exe:
-        try:
-            import imageio_ffmpeg  # type: ignore
-
-            exe = imageio_ffmpeg.get_ffmpeg_exe()
-        except Exception as exc:
-            raise RuntimeError("FFmpeg was not found for audio extraction.") from exc
-
+    preprocess_audio: bool = True,
+) -> List[str]:
     cmd = [
         exe,
         "-nostdin",
@@ -964,8 +1265,10 @@ def extract_mono_wav(
     ]
     if audio_stream_index is not None:
         cmd.extend(["-map", f"0:{audio_stream_index}"])
+    cmd.append("-vn")
+    if preprocess_audio:
+        cmd.extend(["-af", SPEECH_PREPROCESS_FILTER])
     cmd.extend([
-        "-vn",
         "-ac",
         "1",
         "-ar",
@@ -974,6 +1277,10 @@ def extract_mono_wav(
         "pcm_s16le",
         str(wav_path),
     ])
+    return cmd
+
+
+def _run_ffmpeg_extract(cmd: List[str], cancel: Optional[threading.Event] = None) -> Tuple[int, str]:
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -989,12 +1296,49 @@ def extract_mono_wav(
                 proc.kill()
             raise InterruptedError("Audio extraction cancelled.")
         time.sleep(0.05)
-
     _, err = proc.communicate()
-    if proc.returncode != 0:
+    return proc.returncode, err.decode("utf-8", errors="ignore").strip()
+
+
+def extract_mono_wav(
+    video_path: Path,
+    wav_path: Path,
+    ffmpeg_exe: Optional[str] = None,
+    cancel: Optional[threading.Event] = None,
+    audio_stream_index: Optional[int] = None,
+    preprocess_audio: bool = True,
+) -> float:
+    exe = ffmpeg_exe or shutil.which("ffmpeg")
+    if not exe:
+        try:
+            import imageio_ffmpeg  # type: ignore
+
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception as exc:
+            raise RuntimeError("FFmpeg was not found for audio extraction.") from exc
+
+    cmd = build_audio_extract_cmd(
+        exe,
+        video_path,
+        wav_path,
+        audio_stream_index=audio_stream_index,
+        preprocess_audio=preprocess_audio,
+    )
+    rc, err_msg = _run_ffmpeg_extract(cmd, cancel=cancel)
+    if rc != 0 and preprocess_audio:
+        # Fallback if a custom FFmpeg build omits dynaudnorm/highpass filters
+        fallback_cmd = build_audio_extract_cmd(
+            exe,
+            video_path,
+            wav_path,
+            audio_stream_index=audio_stream_index,
+            preprocess_audio=False,
+        )
+        rc, err_msg = _run_ffmpeg_extract(fallback_cmd, cancel=cancel)
+
+    if rc != 0:
         raise RuntimeError(
-            "Could not extract audio from this video.\n"
-            + err.decode("utf-8", errors="ignore").strip()
+            "Could not extract audio from this video.\n" + err_msg
         )
     if not wav_path.exists() or wav_path.stat().st_size < 100:
         raise RuntimeError("This video does not appear to have an audio track.")
@@ -1002,71 +1346,294 @@ def extract_mono_wav(
         return wf.getnframes() / float(wf.getframerate() or 16000)
 
 
+@dataclass(frozen=True)
+class PlannedAudioChunk:
+    start_sample: int
+    end_sample: int
+    keep_start_sec: float
+    keep_end_sec: float
+
+
+def plan_padded_vad_chunks(
+    intervals: Sequence[Tuple[int, int]],
+    total_samples: int,
+    *,
+    sr: int = 16000,
+    pad_sec: float = 0.25,
+    max_chunk_sec: float = 18.0,
+    overlap_sec: float = 1.5,
+) -> List[PlannedAudioChunk]:
+    """Expand raw Silero VAD intervals with pre/post context and overlap-safe splits.
+
+    - Adds ±pad_sec of acoustic context so soft word onsets/offsets are never clipped.
+    - Merges adjacent padded windows whose combined duration stays <= max_chunk_sec.
+    - Splits long continuous segments (e.g. music-backed speech hitting VAD max duration)
+      into overlapping windows with midpoint ownership bounds (keep_start_sec..keep_end_sec)
+      so boundary words are never cut in half or duplicated.
+    """
+    if not intervals or total_samples <= 0 or sr <= 0:
+        return []
+
+    pad_samps = max(0, int(round(pad_sec * sr)))
+    max_samps = max(sr * 2, int(round(max_chunk_sec * sr)))
+    ov_samps = max(0, min(max_samps // 3, int(round(overlap_sec * sr))))
+
+    # Clamp, sort, and expand each VAD interval by ±pad_sec
+    expanded: List[List[int]] = []
+    for s0, s1 in sorted(intervals, key=lambda x: (x[0], x[1])):
+        a = max(0, min(total_samples, int(s0) - pad_samps))
+        b = max(a, min(total_samples, int(s1) + pad_samps))
+        if b - a < int(0.05 * sr):
+            continue
+        if expanded and a <= expanded[-1][1] and (max(expanded[-1][1], b) - expanded[-1][0]) <= max_samps:
+            expanded[-1][1] = max(expanded[-1][1], b)
+        elif expanded and a < expanded[-1][1]:
+            # Overlap without exceeding max_samps: split cleanly at midpoint unless overlap needed
+            expanded.append([a, b])
+        else:
+            expanded.append([a, b])
+
+    planned: List[PlannedAudioChunk] = []
+    for a, b in expanded:
+        if (b - a) <= max_samps:
+            planned.append(
+                PlannedAudioChunk(
+                    start_sample=a,
+                    end_sample=b,
+                    keep_start_sec=a / float(sr),
+                    keep_end_sec=b / float(sr),
+                )
+            )
+            continue
+
+        # Long continuous block: tile with overlap_sec and assign ownership at overlap midpoints
+        step = max(sr, max_samps - ov_samps)
+        cur = a
+        sub_windows: List[Tuple[int, int]] = []
+        while cur < b:
+            end = min(b, cur + max_samps)
+            sub_windows.append((cur, end))
+            if end >= b:
+                break
+            cur += step
+
+        for idx, (ws, we) in enumerate(sub_windows):
+            if idx == 0:
+                keep_s = ws / float(sr)
+            else:
+                prev_end = sub_windows[idx - 1][1]
+                keep_s = ((ws + prev_end) * 0.5) / float(sr)
+            if idx == len(sub_windows) - 1:
+                keep_e = we / float(sr)
+            else:
+                next_start = sub_windows[idx + 1][0]
+                keep_e = ((next_start + we) * 0.5) / float(sr)
+            planned.append(
+                PlannedAudioChunk(
+                    start_sample=ws,
+                    end_sample=we,
+                    keep_start_sec=keep_s,
+                    keep_end_sec=keep_e,
+                )
+            )
+
+    # Ensure adjacent non-split overlapping windows also have non-overlapping ownership
+    for i in range(len(planned) - 1):
+        curr_c = planned[i]
+        next_c = planned[i + 1]
+        if curr_c.keep_end_sec > next_c.keep_start_sec:
+            mid = 0.5 * (curr_c.keep_end_sec + next_c.keep_start_sec)
+            planned[i] = PlannedAudioChunk(curr_c.start_sample, curr_c.end_sample, curr_c.keep_start_sec, mid)
+            planned[i + 1] = PlannedAudioChunk(next_c.start_sample, next_c.end_sample, mid, next_c.keep_end_sec)
+    return planned
+
+
+def merge_overlapped_words(
+    chunk_results: Sequence[Tuple[PlannedAudioChunk, Sequence[WordItem]]],
+    *,
+    dedup_window_sec: float = 0.25,
+) -> List[WordItem]:
+    """Reconcile words decoded from padded/overlapping chunks without boundary drops or duplicates."""
+    merged: List[WordItem] = []
+    for chunk, chunk_words in chunk_results:
+        for w in chunk_words:
+            mid = 0.5 * (w.start + w.end)
+            if mid < chunk.keep_start_sec - 1e-4 or mid > chunk.keep_end_sec + 1e-4:
+                continue
+            if merged:
+                prev = merged[-1]
+                if prev.norm == w.norm and abs(w.start - prev.start) <= dedup_window_sec:
+                    continue
+                if w.start < prev.end and prev.norm == w.norm and (prev.end - w.start) > 0.02:
+                    continue
+            merged.append(w)
+    merged.sort(key=lambda item: (item.start, item.end))
+    return merged
+
+
 class OfflineSpeechScanner:
-    """Thread-safe offline English VAD + Parakeet CTC word-timestamp scanner."""
+    """Thread-safe offline English VAD + multi-tier ASR word-timestamp scanner."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._decode_lock = threading.Lock()
-        self._recognizer = None
+        self._recognizers: Dict[Tuple[str, str], Any] = {}
+        self._hotword_files: List[Path] = []
         self._threads = max(2, min(6, os.cpu_count() or 4))
+
+    def _create_recognizer(
+        self,
+        spec: ASRModelSpec,
+        hotwords: Optional[Sequence[str]] = None,
+        hotword_boost: float = 2.0,
+    ) -> Any:
+        try:
+            import sherpa_onnx
+        except ImportError as exc:
+            raise RuntimeError(
+                "sherpa-onnx is not installed. Run: pip install sherpa-onnx numpy"
+            ) from exc
+
+        files = _resolve_asr_files(spec)
+        if spec.kind == "nemo_ctc":
+            return sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
+                model=str(files["model"]),
+                tokens=str(files["tokens"]),
+                num_threads=self._threads,
+                sample_rate=16000,
+                feature_dim=spec.feature_dim,
+                decoding_method="greedy_search",
+                provider="cpu",
+            )
+
+        if spec.kind == "nemo_transducer":
+            kwargs = dict(
+                encoder=str(files["encoder"]),
+                decoder=str(files["decoder"]),
+                joiner=str(files["joiner"]),
+                tokens=str(files["tokens"]),
+                num_threads=self._threads,
+                sample_rate=16000,
+                feature_dim=spec.feature_dim,
+                decoding_method="greedy_search",
+                model_type="nemo_transducer",
+                provider="cpu",
+            )
+            try:
+                return sherpa_onnx.OfflineRecognizer.from_transducer(**kwargs)
+            except Exception:
+                # Some exports expect 80-dim features instead of 128
+                kwargs["feature_dim"] = 80 if spec.feature_dim != 80 else 128
+                return sherpa_onnx.OfflineRecognizer.from_transducer(**kwargs)
+
+        # Zipformer transducer with optional hotword contextual biasing
+        hw_text = format_hotwords_text(hotwords or (), boost=hotword_boost) if spec.supports_hotwords else ""
+        bpe_vocab = files.get("bpe_vocab")
+        if hw_text and bpe_vocab and bpe_vocab.exists():
+            SPEECH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            hw_hash = hashlib.md5(hw_text.encode("utf-8")).hexdigest()[:12]
+            hw_path = SPEECH_CACHE_DIR / f"hotwords_{hw_hash}.txt"
+            hw_path.write_text(hw_text, encoding="utf-8")
+            self._hotword_files.append(hw_path)
+            return sherpa_onnx.OfflineRecognizer.from_transducer(
+                encoder=str(files["encoder"]),
+                decoder=str(files["decoder"]),
+                joiner=str(files["joiner"]),
+                tokens=str(files["tokens"]),
+                num_threads=self._threads,
+                sample_rate=16000,
+                feature_dim=spec.feature_dim,
+                decoding_method="modified_beam_search",
+                max_active_paths=4,
+                modeling_unit="bpe",
+                bpe_vocab=str(bpe_vocab),
+                hotwords_file=str(hw_path),
+                hotwords_score=max(0.5, min(6.0, float(hotword_boost))),
+                provider="cpu",
+            )
+
+        return sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=str(files["encoder"]),
+            decoder=str(files["decoder"]),
+            joiner=str(files["joiner"]),
+            tokens=str(files["tokens"]),
+            num_threads=self._threads,
+            sample_rate=16000,
+            feature_dim=spec.feature_dim,
+            decoding_method="greedy_search",
+            provider="cpu",
+        )
 
     def ensure_loaded(
         self,
         include_punctuation: bool = True,
         cancel: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
-    ) -> None:
+        *,
+        asr_tier: str = "fast",
+        hotwords: Optional[Sequence[str]] = None,
+        hotword_boost: float = 2.0,
+    ) -> Any:
+        spec = get_asr_model_spec(asr_tier)
         ensure_models_downloaded(
             include_punctuation=include_punctuation,
             cancel=cancel,
             progress_cb=progress_cb,
+            asr_tier=spec.tier,
         )
+        hw_tag = _hotwords_cache_tag(spec, hotwords=hotwords, hotword_boost=hotword_boost)
+        cache_key = (spec.tier, hw_tag)
         with self._lock:
-            if self._recognizer is not None:
-                return
+            existing = self._recognizers.get(cache_key)
+            if existing is not None:
+                return existing
             if progress_cb:
-                progress_cb(0.02, "Loading offline English speech engine...")
-            try:
-                import sherpa_onnx
-            except ImportError as exc:
-                raise RuntimeError(
-                    "sherpa-onnx is not installed. Run: pip install sherpa-onnx numpy"
-                ) from exc
+                progress_cb(0.02, f"Loading {spec.label}...")
+            rec = self._create_recognizer(spec, hotwords=hotwords, hotword_boost=hotword_boost)
+            # Keep at most 2 recognizers resident in RAM
+            if len(self._recognizers) >= 2:
+                self._recognizers.pop(next(iter(self._recognizers)))
+            self._recognizers[cache_key] = rec
+            return rec
 
-            self._recognizer = sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
-                model=str(ASR_MODEL),
-                tokens=str(ASR_TOKENS),
-                num_threads=self._threads,
-                sample_rate=16000,
-                feature_dim=80,
-                decoding_method="greedy_search",
-                provider="cpu",
-            )
-
-    def _decode_segment(self, start_sample: int, raw_samples) -> List[WordItem]:
+    def _decode_segment(
+        self,
+        recognizer: Any,
+        start_sample: int,
+        raw_samples,
+        *,
+        refine_edges: bool = True,
+    ) -> List[WordItem]:
         arr = np.asarray(raw_samples, dtype=np.float32)
         if arr.size < 400:
             return []
         with self._decode_lock:
-            stream = self._recognizer.create_stream()
+            stream = recognizer.create_stream()
             stream.accept_waveform(16000, arr)
-            self._recognizer.decode_stream(stream)
+            recognizer.decode_stream(stream)
             res = stream.result
             txt = str(getattr(res, "text", "") or "").strip()
             if not txt:
                 return []
             toks = getattr(res, "tokens", None)
             ts = getattr(res, "timestamps", None)
+            durs = getattr(res, "durations", None)
             toks_list = list(toks) if toks else None
             ts_list = list(ts) if ts else None
-        return tokens_to_words(
+            durs_list = list(durs) if durs else None
+        seg_start = start_sample / 16000.0
+        seg_end = (start_sample + arr.size) / 16000.0
+        words = tokens_to_words(
             toks_list,
             ts_list,
-            start_sample / 16000.0,
-            (start_sample + arr.size) / 16000.0,
+            seg_start,
+            seg_end,
             txt,
+            durations=durs_list,
         )
+        if refine_edges and words:
+            words = refine_word_timestamps_with_audio(words, arr, 16000, seg_start)
+        return words
 
     def transcribe_words(
         self,
@@ -1078,6 +1645,11 @@ class OfflineSpeechScanner:
         wav_dest: Optional[Path] = None,
         force_rescan: bool = False,
         audio_stream_index: Optional[int] = None,
+        *,
+        asr_tier: str = "fast",
+        hotwords: Optional[Sequence[str]] = None,
+        hotword_boost: float = 2.0,
+        preprocess_audio: bool = True,
     ) -> Tuple[float, List[WordItem], bool]:
         """Return (duration_sec, word_items, from_cache).
 
@@ -1086,17 +1658,28 @@ class OfflineSpeechScanner:
         if cancel and cancel.is_set():
             raise InterruptedError("Scan cancelled.")
 
+        spec = get_asr_model_spec(asr_tier)
         if not force_rescan:
-            cached = load_speech_cache(video_path, audio_stream_index=audio_stream_index)
+            cached = load_speech_cache(
+                video_path,
+                audio_stream_index=audio_stream_index,
+                asr_tier=spec.tier,
+                hotwords=hotwords,
+                hotword_boost=hotword_boost,
+                preprocess_audio=preprocess_audio,
+            )
             if cached is not None:
                 if progress_cb:
                     progress_cb(0.75, f"Loaded {len(cached[1]):,} cached word timestamps")
                 return cached[0], cached[1], True
 
-        self.ensure_loaded(
+        recognizer = self.ensure_loaded(
             include_punctuation=include_punctuation,
             cancel=cancel,
             progress_cb=progress_cb,
+            asr_tier=spec.tier,
+            hotwords=hotwords,
+            hotword_boost=hotword_boost,
         )
         if cancel and cancel.is_set():
             raise InterruptedError("Scan cancelled.")
@@ -1105,23 +1688,25 @@ class OfflineSpeechScanner:
 
         def _run_with_wav(wav_file: Path) -> Tuple[float, List[WordItem], bool]:
             if progress_cb:
-                progress_cb(0.04, "Extracting 16 kHz audio track...")
+                pp_note = " (speech-normalized)" if preprocess_audio else ""
+                progress_cb(0.04, f"Extracting 16 kHz audio track{pp_note}...")
             duration = extract_mono_wav(
                 video_path,
                 wav_file,
                 ffmpeg_exe=ffmpeg_exe,
                 cancel=cancel,
                 audio_stream_index=audio_stream_index,
+                preprocess_audio=preprocess_audio,
             )
             if progress_cb:
-                progress_cb(0.08, f"Scanning speech (00:00:00 / {fmt_ts(duration)})...")
+                progress_cb(0.08, f"Detecting speech regions (00:00:00 / {fmt_ts(duration)})...")
 
             cfg = sherpa_onnx.VadModelConfig()
             cfg.silero_vad.model = str(VAD_PATH)
             cfg.silero_vad.threshold = 0.35
-            cfg.silero_vad.min_silence_duration = 0.50
-            cfg.silero_vad.min_speech_duration = 0.25
-            cfg.silero_vad.max_speech_duration = 20.0
+            cfg.silero_vad.min_silence_duration = 0.45
+            cfg.silero_vad.min_speech_duration = 0.20
+            cfg.silero_vad.max_speech_duration = 18.0
             cfg.silero_vad.window_size = 512
             cfg.sample_rate = 16000
             cfg.num_threads = 1
@@ -1130,24 +1715,22 @@ class OfflineSpeechScanner:
             window_size = int(getattr(cfg.silero_vad, "window_size", 512) or 512)
             vad = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=120)
 
-            words: List[WordItem] = []
-            t0 = time.monotonic()
-            processed_samples = 0
+            raw_intervals: List[Tuple[int, int]] = []
             leftover = np.empty(0, dtype=np.float32)
 
-            def drain_vad() -> None:
+            def drain_intervals() -> None:
                 while not vad.empty():
                     if cancel and cancel.is_set():
                         raise InterruptedError("Scan cancelled.")
                     seg = vad.front
-                    # IMPORTANT: Copy start & samples BEFORE vad.pop(), because
-                    # sherpa_onnx's vad.front returns a view invalidated by pop().
                     seg_start = int(seg.start)
-                    seg_samples = np.array(seg.samples, dtype=np.float32, copy=True)
+                    seg_len = len(seg.samples)
                     vad.pop()
-                    words.extend(self._decode_segment(seg_start, seg_samples))
+                    if seg_len >= 400:
+                        raw_intervals.append((seg_start, seg_start + seg_len))
 
             with wave.open(str(wav_file), "rb") as wf:
+                total_samples = wf.getnframes()
                 while raw := wf.readframes(160000):  # 10s chunks
                     if cancel and cancel.is_set():
                         raise InterruptedError("Scan cancelled.")
@@ -1158,30 +1741,64 @@ class OfflineSpeechScanner:
                     leftover = samps[usable:]
                     for offset in range(0, usable, window_size):
                         vad.accept_waveform(samps[offset : offset + window_size])
-                    drain_vad()
-
-                    processed_samples += usable
-                    if duration > 0 and progress_cb:
-                        pos = min(duration, processed_samples / 16000.0)
-                        frac = min(0.99, max(0.0, pos / duration))
-                        elapsed = time.monotonic() - t0
-                        eta = f" — {fmt_eta(elapsed * (1.0 - frac) / frac)}" if frac >= 0.04 and elapsed >= 1.5 else ""
-                        progress_cb(
-                            0.08 + 0.72 * frac,
-                            f"Scanning speech {fmt_ts(pos)} / {fmt_ts(duration)} ({int(frac * 100)}%){eta}",
-                        )
+                    drain_intervals()
 
             if leftover.size:
                 padded = np.zeros(window_size, dtype=np.float32)
                 padded[: leftover.size] = leftover
                 vad.accept_waveform(padded)
-            # Trailing 0.5s silence ensures final utterance is flushed cleanly by Silero VAD.
             vad.accept_waveform(np.zeros(window_size * 16, dtype=np.float32))
             vad.flush()
-            drain_vad()
+            drain_intervals()
 
-            words.sort(key=lambda w: (w.start, w.end))
-            save_speech_cache(video_path, duration, words, audio_stream_index=audio_stream_index)
+            # Build padded & overlap-safe chunks from raw VAD intervals
+            chunks = plan_padded_vad_chunks(
+                raw_intervals,
+                total_samples,
+                sr=16000,
+                pad_sec=0.25,
+                max_chunk_sec=18.0,
+                overlap_sec=1.5,
+            )
+
+            t0 = time.monotonic()
+            chunk_results: List[Tuple[PlannedAudioChunk, List[WordItem]]] = []
+            with wave.open(str(wav_file), "rb") as wf:
+                total_chunks = len(chunks)
+                for idx, ch in enumerate(chunks, 1):
+                    if cancel and cancel.is_set():
+                        raise InterruptedError("Scan cancelled.")
+                    wf.setpos(ch.start_sample)
+                    raw = wf.readframes(max(0, ch.end_sample - ch.start_sample))
+                    samps = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    c_words = self._decode_segment(
+                        recognizer,
+                        ch.start_sample,
+                        samps,
+                        refine_edges=True,
+                    )
+                    chunk_results.append((ch, c_words))
+                    if duration > 0 and progress_cb:
+                        pos = min(duration, ch.end_sample / 16000.0)
+                        frac = min(0.99, max(0.0, idx / float(max(1, total_chunks))))
+                        elapsed = time.monotonic() - t0
+                        eta = f" — {fmt_eta(elapsed * (1.0 - frac) / frac)}" if frac >= 0.05 and elapsed >= 1.5 else ""
+                        progress_cb(
+                            0.12 + 0.68 * frac,
+                            f"Transcribing {fmt_ts(pos)} / {fmt_ts(duration)} ({int(frac * 100)}%){eta}",
+                        )
+
+            words = merge_overlapped_words(chunk_results)
+            save_speech_cache(
+                video_path,
+                duration,
+                words,
+                audio_stream_index=audio_stream_index,
+                asr_tier=spec.tier,
+                hotwords=hotwords,
+                hotword_boost=hotword_boost,
+                preprocess_audio=preprocess_audio,
+            )
             return duration, words, False
 
         if wav_dest is not None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 from pathlib import Path
 from typing import Optional
 
@@ -23,13 +24,17 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QTextBrowser,
     QVBoxLayout,
 )
 
 from auto_vcj import KeywordScanResult
 from keyword_scanner import (
+    ASR_MODELS,
     KeywordPresetSettings,
     SubtitleSource,
+    WordItem,
+    get_asr_model_spec,
     is_audio_non_english,
     list_subtitle_sources,
     models_status,
@@ -66,6 +71,8 @@ class KeywordScanDialog(QDialog):
         self._existing_range_count = max(0, int(existing_range_count))
         self._subtitle_sources: list[SubtitleSource] = []
         self._clips: list[SentenceClip] = []
+        self._words: list[WordItem] = []
+        self._scan_duration: float = float(getattr(media_info, "duration", 0.0) or 0.0) if media_info is not None else 0.0
         self._scanning = False
         self._export_active = False
         self._updating_table = False
@@ -148,6 +155,25 @@ class KeywordScanDialog(QDialog):
         self.force_rescan_cb.setToolTip("Ignore cached word timestamps and re-transcribe audio from scratch")
         source_row.addWidget(self.force_rescan_cb)
         cfg_layout.addLayout(source_row)
+
+        model_row = QHBoxLayout()
+        model_row.setSpacing(10)
+        model_row.addWidget(QLabel("Speech model:"))
+        self.model_combo = QComboBox()
+        self.model_combo.setMinimumWidth(260)
+        for tier_key in ("fast", "accurate", "hotwords"):
+            spec = ASR_MODELS[tier_key]
+            self.model_combo.addItem(spec.label, spec.tier)
+        self.model_combo.setToolTip(
+            "Fast: quick CPU Parakeet 110M CTC • Accurate: higher-accuracy Parakeet TDT 0.6B with native punctuation • Keyword-Boosted: Zipformer beam-search hotword biasing"
+        )
+        self.model_combo.currentIndexChanged.connect(self._refresh_model_badge)
+        model_row.addWidget(self.model_combo, 1)
+
+        self.preprocess_cb = QCheckBox("Normalize speech audio")
+        self.preprocess_cb.setToolTip("Apply high-pass + dynamic loudness normalization before VAD/ASR to improve quiet or noisy dialogue")
+        model_row.addWidget(self.preprocess_cb)
+        cfg_layout.addLayout(model_row)
 
         toggles_grid = QGridLayout()
         toggles_grid.setHorizontalSpacing(18)
@@ -260,6 +286,21 @@ class KeywordScanDialog(QDialog):
         sel_row.addSpacing(10)
         sel_row.addWidget(self.preview_btn)
         sel_row.addWidget(self.stop_preview_btn)
+        sel_row.addSpacing(10)
+
+        self.nudge_start_minus_btn = self._button("Start -0.25s", lambda: self._nudge_selected_clip(start_delta=-0.25))
+        self.nudge_start_plus_btn = self._button("Start +0.25s", lambda: self._nudge_selected_clip(start_delta=0.25))
+        self.nudge_end_minus_btn = self._button("End -0.25s", lambda: self._nudge_selected_clip(end_delta=-0.25))
+        self.nudge_end_plus_btn = self._button("End +0.25s", lambda: self._nudge_selected_clip(end_delta=0.25))
+        for btn in (
+            self.nudge_start_minus_btn,
+            self.nudge_start_plus_btn,
+            self.nudge_end_minus_btn,
+            self.nudge_end_plus_btn,
+        ):
+            btn.setToolTip("Fine-tune the selected clip boundary by 0.25 seconds")
+            sel_row.addWidget(btn)
+
         sel_row.addStretch(1)
 
         self.selection_summary_label = QLabel("No clips detected yet")
@@ -269,7 +310,7 @@ class KeywordScanDialog(QDialog):
 
         # ---- Detected Sentence Clips Table ----
         self.results_table = QTableWidget(0, 7)
-        self.results_table.setMinimumHeight(140)
+        self.results_table.setMinimumHeight(130)
         self.results_table.setHorizontalHeaderLabels(
             ["Keep", "#", "Start", "End", "Len", "Keyword", "Detected Sentence"]
         )
@@ -284,8 +325,37 @@ class KeywordScanDialog(QDialog):
         self.results_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.results_table.cellDoubleClicked.connect(self._row_double_clicked)
         self.results_table.itemChanged.connect(self._table_item_changed)
-        self.results_table.itemSelectionChanged.connect(self._sync_controls_enabled)
+        self.results_table.itemSelectionChanged.connect(self._on_selection_changed)
         root.addWidget(self.results_table, 1)
+
+        # ---- Transcript Context Inspector ----
+        inspector_card = QFrame()
+        inspector_card.setObjectName("card")
+        inspector_layout = QVBoxLayout(inspector_card)
+        inspector_layout.setContentsMargins(10, 8, 10, 8)
+        inspector_layout.setSpacing(6)
+
+        insp_hdr = QHBoxLayout()
+        insp_hdr.setSpacing(8)
+        insp_title = QLabel("TRANSCRIPT INSPECTOR (what speech AI heard around the selected clip)")
+        insp_title.setObjectName("eyebrow")
+        insp_hdr.addWidget(insp_title)
+        insp_hdr.addStretch(1)
+        self.transcript_search_edit = QLineEdit()
+        self.transcript_search_edit.setPlaceholderText("Search recognized transcript...")
+        self.transcript_search_edit.setMaximumWidth(260)
+        self.transcript_search_edit.textChanged.connect(self._refresh_transcript_inspector)
+        insp_hdr.addWidget(self.transcript_search_edit)
+        inspector_layout.addLayout(insp_hdr)
+
+        self.transcript_view = QTextBrowser()
+        self.transcript_view.setMaximumHeight(92)
+        self.transcript_view.setOpenExternalLinks(False)
+        self.transcript_view.setPlaceholderText(
+            "Run a scan to inspect recognized words and surrounding context here."
+        )
+        inspector_layout.addWidget(self.transcript_view)
+        root.addWidget(inspector_card)
 
         # ---- Footer Guidance & Actions ----
         self.summary_label = QLabel(
@@ -409,6 +479,9 @@ class KeywordScanDialog(QDialog):
         self.punct_cb.setChecked(self.settings.use_punctuation)
         self.snap_cb.setChecked(self.settings.silence_snap_ms > 0)
         self.autosave_cb.setChecked(self.settings.auto_save_project)
+        self.preprocess_cb.setChecked(self.settings.preprocess_audio)
+        tier_idx = self.model_combo.findData(self.settings.asr_model_tier)
+        self.model_combo.setCurrentIndex(tier_idx if tier_idx >= 0 else 0)
         self.buffer_spin.setValue(self.settings.fallback_buffer_sec)
         self.pad_spin.setValue(self.settings.edge_padding_sec)
         self.pause_spin.setValue(self.settings.pause_boundary_sec)
@@ -417,6 +490,7 @@ class KeywordScanDialog(QDialog):
 
     def current_settings(self) -> KeywordPresetSettings:
         source_mode = str(self.source_combo.currentData() or "auto")
+        asr_tier = str(self.model_combo.currentData() or "fast")
         return KeywordPresetSettings(
             keywords=parse_queries(self.keywords_edit.text()),
             smart_match=self.smart_match_cb.isChecked(),
@@ -429,6 +503,9 @@ class KeywordScanDialog(QDialog):
             silence_snap_ms=int(self.snap_spin.value()) if self.snap_cb.isChecked() else 0,
             auto_save_project=self.autosave_cb.isChecked(),
             source_mode=source_mode,
+            asr_model_tier=asr_tier,
+            hotword_boost=self.settings.hotword_boost,
+            preprocess_audio=self.preprocess_cb.isChecked(),
         )
 
     def _uses_subtitles_now(self) -> bool:
@@ -451,11 +528,15 @@ class KeywordScanDialog(QDialog):
         if self._uses_subtitles_now():
             self.model_badge.setText("Subtitle Source (Instant)")
             return
-        st = models_status(include_punctuation=self.punct_cb.isChecked())
+        tier = str(self.model_combo.currentData() or "fast")
+        spec = get_asr_model_spec(tier)
+        st = models_status(include_punctuation=self.punct_cb.isChecked(), asr_tier=spec.tier)
         if st["ready"]:
-            self.model_badge.setText("Offline Models Ready")
+            self.model_badge.setText(f"Offline Models Ready ({spec.tier})")
         else:
-            self.model_badge.setText("Models Auto-Download (~118 MB)")
+            punct_mb = 7 if (self.punct_cb.isChecked() and not spec.native_punctuation) else 0
+            total_mb = spec.size_mb + punct_mb + 1
+            self.model_badge.setText(f"Auto-Download (~{total_mb} MB)")
 
     def _clear_keywords_clicked(self) -> None:
         self.keywords_edit.clear()
@@ -476,9 +557,11 @@ class KeywordScanDialog(QDialog):
 
     def _clear_results(self) -> None:
         self._clips = []
+        self._words = []
         self._updating_table = True
         self.results_table.setRowCount(0)
         self._updating_table = False
+        self.transcript_view.clear()
 
     def _start_scan_clicked(self) -> None:
         if self._scanning or self._export_active:
@@ -533,6 +616,8 @@ class KeywordScanDialog(QDialog):
         self.save_preset_btn.setEnabled(not locked)
         self.source_combo.setEnabled(not locked)
         self.force_rescan_cb.setEnabled(not locked and not using_subs)
+        self.model_combo.setEnabled(not locked and not using_subs)
+        self.preprocess_cb.setEnabled(not locked and not using_subs)
         self.smart_match_cb.setEnabled(not locked)
         self.punct_cb.setEnabled(not locked)
         self.snap_cb.setEnabled(not locked)
@@ -549,6 +634,13 @@ class KeywordScanDialog(QDialog):
         self.invert_sel_btn.setEnabled(not self._scanning and has_clips)
         self.preview_btn.setEnabled(not self._scanning and has_row_focus)
         self.stop_preview_btn.setEnabled(not self._scanning and has_clips)
+        for btn in (
+            self.nudge_start_minus_btn,
+            self.nudge_start_plus_btn,
+            self.nudge_end_minus_btn,
+            self.nudge_end_plus_btn,
+        ):
+            btn.setEnabled(not self._scanning and has_row_focus)
 
         can_apply = (not locked) and checked_count > 0
         self.apply_btn.setEnabled(can_apply)
@@ -562,11 +654,15 @@ class KeywordScanDialog(QDialog):
 
     def on_scan_finished(self, result: KeywordScanResult) -> None:
         self._clips = list(result.clips)
+        self._words = list(getattr(result, "words", ()) or ())
+        if result.duration > 0:
+            self._scan_duration = float(result.duration)
         self.force_rescan_cb.setChecked(False)
         self._set_scanning(False)
         self._refresh_model_badge()
         self.progress_bar.setValue(100)
         self._populate_table()
+        self._refresh_transcript_inspector()
 
         kw_str = ", ".join(result.keywords_searched or self.settings.keywords)
         source_note = result.source_label or ("Subtitles" if result.source_used == "subtitles" else "Offline Speech AI")
@@ -766,6 +862,113 @@ class KeywordScanDialog(QDialog):
 
     def _stop_preview_clicked(self) -> None:
         self.stopPreviewRequested.emit()
+
+    def _on_selection_changed(self) -> None:
+        self._sync_controls_enabled()
+        self._refresh_transcript_inspector()
+
+    def _nudge_selected_clip(self, start_delta: float = 0.0, end_delta: float = 0.0) -> None:
+        row = self.results_table.currentRow()
+        if not (0 <= row < len(self._clips)):
+            return
+        clip = self._clips[row]
+        max_dur = self._scan_duration if self._scan_duration > 0 else max(clip.end + 10.0, 1.0)
+        new_start = max(0.0, min(max_dur, round(clip.start + start_delta, 3)))
+        new_end = max(0.0, min(max_dur, round(clip.end + end_delta, 3)))
+        if new_end - new_start < 0.10:
+            if start_delta != 0.0:
+                new_start = max(0.0, round(new_end - 0.10, 3))
+            else:
+                new_end = min(max_dur, round(new_start + 0.10, 3))
+        updated = SentenceClip(
+            start=new_start,
+            end=new_end,
+            keywords=clip.keywords,
+            matched_texts=clip.matched_texts,
+            sentence_text=clip.sentence_text,
+            used_left_fallback=clip.used_left_fallback,
+            used_right_fallback=clip.used_right_fallback,
+        )
+        self._clips[row] = updated
+        self._updating_table = True
+        self.results_table.item(row, 2).setText(format_time(updated.start, with_ms=False))
+        self.results_table.item(row, 2).setToolTip(format_time(updated.start))
+        self.results_table.item(row, 3).setText(format_time(updated.end, with_ms=False))
+        self.results_table.item(row, 3).setToolTip(format_time(updated.end))
+        dur_s = updated.duration
+        dur_str = f"{dur_s:.1f}s" if dur_s < 60.0 else f"{int(dur_s // 60)}m {int(round(dur_s % 60)):02d}s"
+        self.results_table.item(row, 4).setText(dur_str)
+        self.results_table.item(row, 4).setToolTip(format_time(dur_s))
+        self._updating_table = False
+        self._update_selection_summary()
+        self._refresh_transcript_inspector()
+        self.status_label.setText(
+            f"Adjusted clip #{row + 1}: {format_time(updated.start)} -> {format_time(updated.end)} ({dur_str})"
+        )
+
+    def _refresh_transcript_inspector(self) -> None:
+        query = self.transcript_search_edit.text().strip().lower()
+        row = self.results_table.currentRow()
+        if query and self._words:
+            snippets: list[str] = []
+            for idx, w in enumerate(self._words):
+                if query in w.display.lower() or query in w.norm:
+                    lo = max(0, idx - 8)
+                    hi = min(len(self._words), idx + 9)
+                    parts = []
+                    for k in range(lo, hi):
+                        tok = html.escape(self._words[k].display)
+                        if k == idx:
+                            parts.append(f"<b style='color:#f59e0b'>{tok}</b>")
+                        else:
+                            parts.append(tok)
+                    snippets.append(f"<code>{format_time(w.start, with_ms=False)}</code> " + " ".join(parts))
+                    if len(snippets) >= 8:
+                        break
+            if snippets:
+                self.transcript_view.setHtml("<br>".join(snippets))
+            else:
+                self.transcript_view.setPlainText(f"No recognized words contain '{query}'.")
+            return
+
+        if 0 <= row < len(self._clips):
+            clip = self._clips[row]
+            if self._words:
+                ctx_lo = max(0.0, clip.start - 5.0)
+                ctx_hi = clip.end + 5.0
+                matched_norms = {
+                    tok
+                    for mt in clip.matched_texts
+                    for tok in mt.lower().split()
+                }
+                parts = []
+                for w in self._words:
+                    if w.end < ctx_lo or w.start > ctx_hi:
+                        continue
+                    esc = html.escape(w.display)
+                    in_clip = w.end >= clip.start - 0.05 and w.start <= clip.end + 0.05
+                    is_kw = in_clip and (w.norm in matched_norms or w.display.strip(".,!?;:").lower() in matched_norms)
+                    if is_kw:
+                        parts.append(f"<b style='color:#f59e0b'>{esc}</b>")
+                    elif in_clip:
+                        parts.append(f"<b>{esc}</b>")
+                    else:
+                        parts.append(f"<span style='color:#888'>{esc}</span>")
+                if parts:
+                    header = f"<code>{format_time(clip.start)} → {format_time(clip.end)}</code> &nbsp; "
+                    self.transcript_view.setHtml(header + " ".join(parts))
+                    return
+            self.transcript_view.setPlainText(
+                f"{format_time(clip.start)} -> {format_time(clip.end)}  |  {clip.sentence_text}"
+            )
+            return
+
+        if self._words:
+            preview = " ".join(w.display for w in self._words[:60])
+            suffix = " ..." if len(self._words) > 60 else ""
+            self.transcript_view.setPlainText(f"Recognized transcript ({len(self._words):,} words): {preview}{suffix}")
+        else:
+            self.transcript_view.clear()
 
     def _apply_clicked(self, append: bool = False) -> None:
         if self._scanning or self._export_active:
