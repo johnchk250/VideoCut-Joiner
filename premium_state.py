@@ -79,9 +79,10 @@ class ProjectState:
     export: ExportSettings = field(default_factory=ExportSettings)
     position: float = 0.0
     zoom_seconds: float = 120.0
+    range_meta: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "version": PROJECT_VERSION,
             "source": self.source,
             "output": self.output,
@@ -91,6 +92,9 @@ class ProjectState:
             "position": self.position,
             "zoom_seconds": self.zoom_seconds,
         }
+        if self.range_meta:
+            payload["range_meta"] = dict(self.range_meta)
+        return payload
 
     @staticmethod
     def from_dict(payload: dict) -> "ProjectState":
@@ -114,6 +118,7 @@ class ProjectState:
             export=ExportSettings.from_dict(export_payload),
             position=max(0.0, float(payload.get("position") or 0.0)),
             zoom_seconds=max(5.0, float(payload.get("zoom_seconds") or 120.0)),
+            range_meta=dict(payload.get("range_meta")) if isinstance(payload.get("range_meta"), dict) else {},
         )
 
     @staticmethod

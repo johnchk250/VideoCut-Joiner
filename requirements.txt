@@ -1,6 +1,10 @@
 PySide6>=6.8,<7
+numpy>=1.24
+sherpa-onnx>=1.10
 
 # Runtime components outside pip:
 # - FFmpeg and FFprobe for analysis, cutting, joining, encoding and validation.
 # - VLC Media Player / LibVLC matching the app architecture for embedded live
 #   playback with audio. VLC 3.x is the primary compatibility target.
+# - Offline English speech + punctuation ONNX models auto-download once (~118 MB)
+#   into ~/.videocut_joiner_premium/models on first Keyword Scan.

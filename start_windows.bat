@@ -9,12 +9,12 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python -c "import PySide6" >nul 2>nul
+python -c "import PySide6, numpy, sherpa_onnx" >nul 2>nul
 if errorlevel 1 (
-    echo Installing the premium Qt desktop runtime...
-    python -m pip install --quiet "PySide6>=6.8,<7"
+    echo Installing desktop and offline speech dependencies...
+    python -m pip install --quiet -r requirements.txt
     if errorlevel 1 (
-        echo PySide6 could not be installed.
+        echo Required Python packages could not be installed.
         pause
         exit /b 1
     )

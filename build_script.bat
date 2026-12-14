@@ -81,7 +81,7 @@ if /i "%~1"=="--portable" (
 
 :: 4. Install/verify build dependencies
 echo [3/4] Installing / verifying PySide6 and PyInstaller...
-%PYTHON_CMD% -m pip install --upgrade pip pyinstaller "PySide6>=6.8,<7" tkinterdnd2
+%PYTHON_CMD% -m pip install --upgrade pip pyinstaller "PySide6>=6.8,<7" "numpy>=1.24" "sherpa-onnx>=1.10" tkinterdnd2
 if errorlevel 1 (
     echo [ERROR] Failed to install required Python packages.
     pause

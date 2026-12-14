@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1 (Offline Keyword Finder & Batch Auto-Cut)
+
+- Added an offline English keyword finder with exact and smart matching, optional punctuation restoration, and saved keyword presets.
+- Added sentence-level clip detection around keyword matches, with configurable padding, pause boundaries, silence snapping, and merging for nearby matches.
+- Added a results dialog for previewing, selecting, and applying detected clips as Keep ranges, with optional `.vcj.json` project saving.
+- Added `auto_vcj.py` batch scanning for folders of videos, with optional Smart Auto exports.
+- Added speech timestamp caching and automatic setup of the local English recognition and punctuation models on first scan.
+
 ## 2.0 (UI Refinement & Smooth Video Seeker Update)
 
 - Added a dedicated interactive **Video Seeker Bar** (`SmoothSeekSlider`) below the video preview with click-to-seek, drag scrubbing, cut-range highlights, hover timecode preview, and flanking `‹ 5s` / `5s ›` step controls.

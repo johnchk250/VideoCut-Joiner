@@ -62,6 +62,9 @@ class JobController(QObject):
     exportFinished = Signal(object)
     exportFailed = Signal(str)
     exportStateChanged = Signal(bool)
+    keywordScanProgress = Signal(int, float, str)
+    keywordScanFinished = Signal(int, object)
+    keywordScanFailed = Signal(int, str)
 
     def __init__(self, tools: FFmpegTools, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -328,6 +331,44 @@ class JobController(QObject):
 
         self._start(work, done, failed)
         return True
+
+    def start_keyword_scan(self, video_path: str, settings: object) -> int:
+        token = self._next_token("keywords")
+        cancel = self._cancels["keywords"]
+
+        def progress(value: float, message: str) -> None:
+            if token == self._tokens.get("keywords"):
+                self.keywordScanProgress.emit(token, float(value), str(message))
+
+        def work():
+            from auto_vcj import run_keyword_video_scan
+
+            return run_keyword_video_scan(
+                video_path=video_path,
+                settings=settings,
+                ffmpeg_exe=self.tools.ffmpeg,
+                cancel=cancel,
+                progress_cb=progress,
+            )
+
+        def done(result: object) -> None:
+            if token == self._tokens.get("keywords"):
+                self.keywordScanFinished.emit(token, result)
+
+        def failed(exc: BaseException) -> None:
+            if token == self._tokens.get("keywords"):
+                if isinstance(exc, InterruptedError) or "cancel" in str(exc).lower():
+                    self.keywordScanFailed.emit(token, "Keyword scan cancelled")
+                else:
+                    self.keywordScanFailed.emit(token, str(exc))
+
+        self._start(work, done, failed)
+        return token
+
+    def cancel_keyword_scan(self) -> None:
+        cancel = self._cancels.get("keywords")
+        if cancel:
+            cancel.set()
 
     def cancel_export(self) -> None:
         cancel = self._cancels.get("export")

@@ -59,7 +59,7 @@ from video_engine import (
 
 
 APP_NAME = "VideoCut Joiner Premium"
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
 UI_LAYOUT_VERSION = 3
 SEEK_STEP_SECONDS = 5.0
 APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -84,8 +84,8 @@ QLabel#eyebrow { color: #73849a; font-size: 8pt; font-weight: 700; }
 QLabel#seekerBadge { background: #132238; border: 1px solid #2f4d74; border-radius: 6px; padding: 3px 8px; color: #8eb7ff; font-size: 8pt; font-weight: 700; }
 QLabel#title { font-size: 14pt; font-weight: 700; }
 QLabel#sectionTitle { font-size: 11pt; font-weight: 700; }
-QLineEdit, QComboBox { background: #0b121d; border: 1px solid #2a394e; border-radius: 7px; padding: 6px 9px; selection-background-color: #416fdc; }
-QLineEdit:focus, QComboBox:focus { border: 1px solid #6594ff; }
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { background: #0b121d; border: 1px solid #2a394e; border-radius: 7px; padding: 5px 8px; selection-background-color: #416fdc; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border: 1px solid #6594ff; }
 QPushButton, QToolButton { background: #192537; border: 1px solid #2a3a51; border-radius: 7px; padding: 4px 7px; color: #e8eef7; }
 QPushButton:hover, QToolButton:hover { background: #22324a; border-color: #3b5270; }
 QPushButton:pressed, QToolButton:pressed { background: #2a3d59; }
@@ -328,6 +328,8 @@ class PremiumMainWindow(QMainWindow):
         self._frame_token = 0
         self._preview_token = 0
         self._suggestion_token = 0
+        self._keyword_token = 0
+        self._keyword_dialog = None
         self._closing = False
         self._metadata_full_text = "No source loaded"
         self._play_button_playing: bool | None = None
@@ -414,6 +416,12 @@ class PremiumMainWindow(QMainWindow):
         self.save_project_button.setToolTip("Save current cut project (Ctrl+S)")
         self.save_project_button.clicked.connect(self.save_project)
         toolbar_layout.addWidget(self.save_project_button)
+
+        self.keywords_button = QPushButton("Keywords")
+        self.keywords_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.keywords_button.setToolTip("Auto-find fixed English keywords & cut full sentences (Ctrl+K)")
+        self.keywords_button.clicked.connect(self.open_keyword_finder)
+        toolbar_layout.addWidget(self.keywords_button)
 
         self.recovery_button = QToolButton()
         self.recovery_button.setObjectName("recoveryButton")
@@ -1077,6 +1085,9 @@ class PremiumMainWindow(QMainWindow):
         self.jobs.exportFinished.connect(self._export_finished)
         self.jobs.exportFailed.connect(self._export_failed)
         self.jobs.exportStateChanged.connect(self._export_state_changed)
+        self.jobs.keywordScanProgress.connect(self._keyword_scan_progress)
+        self.jobs.keywordScanFinished.connect(self._keyword_scan_finished)
+        self.jobs.keywordScanFailed.connect(self._keyword_scan_failed)
 
     def _bind_shortcuts(self) -> None:
         self._shortcuts = []
@@ -1098,6 +1109,7 @@ class PremiumMainWindow(QMainWindow):
         bind(".", lambda: self.frame_step(1))
         bind("Ctrl+O", self.open_video)
         bind("Ctrl+S", self.save_project)
+        bind("Ctrl+K", self.open_keyword_finder)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -1136,6 +1148,9 @@ class PremiumMainWindow(QMainWindow):
         return False
 
     def eventFilter(self, watched, event) -> bool:
+        active_win = QApplication.activeWindow()
+        if active_win is not None and active_win is not self:
+            return super().eventFilter(watched, event)
         etype = event.type()
         if etype == QEvent.Type.MouseButtonPress:
             if isinstance(watched, QWidget) and not isinstance(watched, QLineEdit):
@@ -1900,11 +1915,23 @@ class PremiumMainWindow(QMainWindow):
         ranges = self.project.edl.ranges
         self.range_table.blockSignals(True)
         self.range_table.setRowCount(len(ranges))
+        range_meta = self.project.range_meta or {}
         for row, item in enumerate(ranges):
             values = (str(row + 1), format_time(item.start), format_time(item.end), format_time(item.duration))
+            meta = range_meta.get(f"{item.start:.3f}-{item.end:.3f}")
+            tooltip = ""
+            if isinstance(meta, dict):
+                kws = ", ".join(meta.get("keywords") or [])
+                sent = str(meta.get("sentence") or "").strip()
+                if kws and sent:
+                    tooltip = f"[{kws}] {sent}"
+                elif sent or kws:
+                    tooltip = sent or kws
             for column, value in enumerate(values):
                 cell = QTableWidgetItem(value)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if tooltip:
+                    cell.setToolTip(tooltip)
                 self.range_table.setItem(row, column, cell)
         self.range_table.blockSignals(False)
         action = "removed" if self.project.edl.remove_marked else "kept"
@@ -2267,6 +2294,93 @@ class PremiumMainWindow(QMainWindow):
         self.project_path = None
         self.open_source(project.source, project)
 
+    # -------------------------- keyword auto-find ------------------------
+
+    def open_keyword_finder(self) -> None:
+        if not self.media or self.jobs.export_active:
+            return
+        from keyword_dialog import KeywordScanDialog
+
+        if self._keyword_dialog is not None:
+            try:
+                self._keyword_dialog.close()
+            except Exception:
+                pass
+            self._keyword_dialog = None
+
+        dlg = KeywordScanDialog(self.media.path, parent=self)
+        dlg.scanRequested.connect(self._keyword_scan_requested)
+        dlg.cancelRequested.connect(self._keyword_scan_cancelled)
+        dlg.seekRequested.connect(lambda sec: self.seek_to(sec, smooth=False))
+        dlg.applyClipsRequested.connect(self._apply_keyword_clips)
+        self._keyword_dialog = dlg
+        dlg.exec()
+        self.jobs.cancel_keyword_scan()
+        self._keyword_dialog = None
+        self.video_surface.setFocus()
+
+    def _keyword_scan_requested(self, settings) -> None:
+        if not self.media:
+            return
+        self._keyword_token = self.jobs.start_keyword_scan(self.media.path, settings)
+        self.status_label.setText("Scanning video for keywords...")
+
+    def _keyword_scan_cancelled(self) -> None:
+        self.jobs.cancel_keyword_scan()
+
+    def _keyword_scan_progress(self, token: int, fraction: float, message: str) -> None:
+        if token != self._keyword_token:
+            return
+        self.status_label.setText(message)
+        if self._keyword_dialog is not None:
+            self._keyword_dialog.on_scan_progress(fraction, message)
+
+    def _keyword_scan_finished(self, token: int, result) -> None:
+        if token != self._keyword_token:
+            return
+        self.status_label.setText(f"Keyword scan finished: {len(result.clips)} sentence clip(s) found")
+        if self._keyword_dialog is not None:
+            self._keyword_dialog.on_scan_finished(result)
+
+    def _keyword_scan_failed(self, token: int, message: str) -> None:
+        if token != self._keyword_token:
+            return
+        self.status_label.setText(message)
+        if self._keyword_dialog is not None:
+            self._keyword_dialog.on_scan_failed(message)
+
+    def _apply_keyword_clips(self, clips: list, auto_save_vcj: bool) -> None:
+        if not self.media or not clips:
+            return
+        from auto_vcj import default_keyword_project_path
+        from sentence_segmenter import range_meta_key
+
+        new_ranges = [clip.time_range for clip in clips]
+        meta = {range_meta_key(clip.start, clip.end): clip.metadata_entry() for clip in clips}
+        new_edl = EditDecisionList(remove_marked=False).with_ranges(new_ranges, self.media.duration)
+        self.undo_stack.append(self.project.edl)
+        self.redo_stack.clear()
+        self.project = replace(self.project, edl=new_edl, range_meta=meta)
+        self.selected_range = 0 if new_edl.ranges else -1
+        self._refresh_ranges()
+        if new_edl.ranges:
+            self.seek_to(new_edl.ranges[0].start, smooth=False)
+        self._schedule_autosave()
+
+        saved_msg = ""
+        if auto_save_vcj:
+            try:
+                proj_path = default_keyword_project_path(self.media.path)
+                self.project.save(proj_path)
+                self.project_path = proj_path
+                saved_msg = f" • Saved {proj_path.name}"
+            except OSError as exc:
+                saved_msg = f" • Project save warning: {exc}"
+
+        self.status_label.setText(
+            f"Loaded {len(new_edl.ranges)} keyword sentence clip(s) in Keep mode{saved_msg}"
+        )
+
     # ----------------------------- utilities -----------------------------
 
     def _set_editor_enabled(self, enabled: bool) -> None:
@@ -2275,6 +2389,7 @@ class PremiumMainWindow(QMainWindow):
         self.open_button.setEnabled(not self.jobs.export_active)
         self.load_project_button.setEnabled(not self.jobs.export_active)
         self.save_project_button.setEnabled(enabled and not self.jobs.export_active)
+        self.keywords_button.setEnabled(enabled and not self.jobs.export_active)
         self.play_button.setEnabled(enabled)
         self.volume_slider.setEnabled(enabled)
         self.rate_combo.setEnabled(enabled)
