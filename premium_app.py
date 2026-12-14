@@ -7,6 +7,7 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Sequence
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
@@ -331,6 +332,8 @@ class PremiumMainWindow(QMainWindow):
         self._suggestion_token = 0
         self._keyword_token = 0
         self._keyword_dialog = None
+        self._batch_token = 0
+        self._batch_dialog = None
         self._closing = False
         self._metadata_full_text = "No source loaded"
         self._play_button_playing: bool | None = None
@@ -423,6 +426,12 @@ class PremiumMainWindow(QMainWindow):
         self.keywords_button.setToolTip("Auto-find fixed English keywords & cut full sentences (Ctrl+K)")
         self.keywords_button.clicked.connect(self.open_keyword_finder)
         toolbar_layout.addWidget(self.keywords_button)
+
+        self.batch_button = QPushButton("Batch")
+        self.batch_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.batch_button.setToolTip("Drop or queue multiple videos to create .vcj.json projects + trimmed video exports (Ctrl+Shift+K)")
+        self.batch_button.clicked.connect(lambda: self.open_batch_processor())
+        toolbar_layout.addWidget(self.batch_button)
 
         self.recovery_button = QToolButton()
         self.recovery_button.setObjectName("recoveryButton")
@@ -1090,6 +1099,11 @@ class PremiumMainWindow(QMainWindow):
         self.jobs.keywordScanProgress.connect(self._keyword_scan_progress)
         self.jobs.keywordScanFinished.connect(self._keyword_scan_finished)
         self.jobs.keywordScanFailed.connect(self._keyword_scan_failed)
+        self.jobs.batchItemProgress.connect(self._batch_item_progress)
+        self.jobs.batchItemFinished.connect(self._batch_item_finished)
+        self.jobs.batchFinished.connect(self._batch_finished)
+        self.jobs.batchFailed.connect(self._batch_failed)
+        self.jobs.batchStateChanged.connect(self._batch_state_changed)
 
     def _bind_shortcuts(self) -> None:
         self._shortcuts = []
@@ -1119,6 +1133,7 @@ class PremiumMainWindow(QMainWindow):
         bind("Ctrl+O", self.open_video)
         bind("Ctrl+S", self.save_project)
         bind("Ctrl+K", self.open_keyword_finder)
+        bind("Ctrl+Shift+K", lambda: self.open_batch_processor())
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -2290,6 +2305,8 @@ class PremiumMainWindow(QMainWindow):
         self.cancel_export_button.setVisible(active)
         if self._keyword_dialog is not None:
             self._keyword_dialog.set_export_active(active)
+        if self._batch_dialog is not None:
+            self._batch_dialog.set_main_export_active(active)
         if not active:
             self._set_editor_enabled(self.media is not None)
             self._refresh_ranges()
@@ -2550,6 +2567,107 @@ class PremiumMainWindow(QMainWindow):
         if self._keyword_dialog is not None:
             self._keyword_dialog.on_clips_applied(len(clips), len(new_edl.ranges), append, saved_msg)
 
+    # ------------------------ batch keyword export -----------------------
+
+    def open_batch_processor(self, initial_paths: Sequence[str | Path] | None = None) -> None:
+        from batch_keyword_dialog import BatchKeywordDialog
+
+        if self._batch_dialog is not None:
+            if initial_paths:
+                self._batch_dialog.add_paths(initial_paths)
+            self._batch_dialog.set_main_export_active(self.jobs.export_active)
+            self._batch_dialog.show()
+            self._batch_dialog.raise_()
+            self._batch_dialog.activateWindow()
+            return
+
+        default_mode = str(self.export_mode_combo.currentData() or "Smart Auto")
+        default_hw = str(self.encoder_combo.currentData() or "auto")
+        dlg = BatchKeywordDialog(
+            parent=self,
+            initial_paths=initial_paths or (),
+            default_export_mode=default_mode,
+            default_hardware_preference=default_hw,
+        )
+        dlg.set_main_export_active(self.jobs.export_active)
+        dlg.startBatchRequested.connect(self._start_batch_keyword_export)
+        dlg.cancelBatchRequested.connect(self.jobs.cancel_batch_keyword_export)
+        dlg.openProjectRequested.connect(lambda p: self._load_project_path(Path(p)))
+        dlg.finished.connect(self._batch_dialog_closed)
+        self._batch_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _batch_dialog_closed(self, _result: int = 0) -> None:
+        self.jobs.cancel_batch_keyword_export()
+        dlg = self._batch_dialog
+        self._batch_dialog = None
+        if dlg is not None:
+            dlg.deleteLater()
+        if not self._closing:
+            self.video_surface.setFocus()
+
+    def _start_batch_keyword_export(
+        self,
+        video_paths: list[str],
+        settings,
+        output_dir: str,
+        save_project: bool,
+        export_trimmed_video: bool,
+        export_mode: str,
+        hardware_preference: str,
+        force_rescan: bool,
+    ) -> None:
+        if self.jobs.export_active or self.jobs.batch_active:
+            return
+        self._batch_token = self.jobs.start_batch_keyword_export(
+            video_paths,
+            settings,
+            output_dir=output_dir,
+            save_project=save_project,
+            export_trimmed_video=export_trimmed_video,
+            export_mode=export_mode,
+            hardware_preference=hardware_preference,
+            deep_validation=self.deep_validation_checkbox.isChecked() if hasattr(self, "deep_validation_checkbox") else False,
+            force_rescan=force_rescan,
+        )
+
+    def _batch_state_changed(self, active: bool) -> None:
+        self.export_button.setEnabled((not active) and (not self.jobs.export_active) and (self.media is not None))
+        if active:
+            self.status_label.setText("Batch keyword processing running...")
+
+    def _batch_item_progress(self, token: int, item_idx: int, total: int, frac: float, message: str) -> None:
+        if token != self._batch_token:
+            return
+        self.status_label.setText(f"Batch [{item_idx + 1}/{total}] {message}")
+        if self._batch_dialog is not None:
+            self._batch_dialog.on_item_progress(item_idx, total, frac, message)
+
+    def _batch_item_finished(self, token: int, item_idx: int, result) -> None:
+        if token != self._batch_token:
+            return
+        if self._batch_dialog is not None:
+            self._batch_dialog.on_item_finished(item_idx, result)
+
+    def _batch_finished(self, token: int, summary) -> None:
+        if token != self._batch_token:
+            return
+        self.status_label.setText(
+            f"Batch finished: {summary.done_count} exported, "
+            f"{summary.no_matches_count} no matches, {summary.failed_count} failed"
+        )
+        if self._batch_dialog is not None:
+            self._batch_dialog.on_batch_finished(summary)
+
+    def _batch_failed(self, token: int, message: str) -> None:
+        if token != self._batch_token:
+            return
+        self.status_label.setText(message)
+        if self._batch_dialog is not None:
+            self._batch_dialog.on_batch_failed(message)
+
     # ----------------------------- utilities -----------------------------
 
     def _set_editor_enabled(self, enabled: bool) -> None:
@@ -2624,6 +2742,21 @@ class PremiumMainWindow(QMainWindow):
         files = [Path(url.toLocalFile()) for url in event.mimeData().urls() if url.isLocalFile()]
         if not files:
             return
+        if len(files) > 1 or any(p.is_dir() for p in files):
+            from auto_vcj import collect_video_paths
+
+            videos = collect_video_paths(files)
+            if len(videos) >= 2 or (len(videos) == 1 and any(p.is_dir() for p in files)):
+                self.open_batch_processor(videos)
+                event.acceptProposedAction()
+                return
+            if len(videos) == 1:
+                self.open_source(str(videos[0]))
+                event.acceptProposedAction()
+                return
+            self.status_label.setText("No supported video files were found in the dropped items.")
+            event.acceptProposedAction()
+            return
         path = files[0]
         if path.name.lower().endswith((".vcj.json", ".json")):
             self._load_project_path(path)
@@ -2640,6 +2773,12 @@ class PremiumMainWindow(QMainWindow):
             except Exception:
                 pass
             self._keyword_dialog = None
+        if self._batch_dialog is not None:
+            try:
+                self._batch_dialog.close()
+            except Exception:
+                pass
+            self._batch_dialog = None
         self._smooth_seek_timer.stop()
         self._player_seek_timer.stop()
         app = QApplication.instance()

@@ -10,7 +10,16 @@ import time
 import wave
 from pathlib import Path
 
-from auto_vcj import KeywordScanResult, build_project_from_clips, run_keyword_video_scan
+from auto_vcj import (
+    BatchJobSummary,
+    BatchVideoResult,
+    KeywordScanResult,
+    build_project_from_clips,
+    collect_video_paths,
+    resolve_batch_output_paths,
+    run_batch_keyword_export,
+    run_keyword_video_scan,
+)
 from benchmark_keywords import ExpectedKeywordHit, evaluate_benchmark_case
 from keyword_scanner import (
     ASR_DIR,
@@ -583,8 +592,146 @@ def test_benchmark_metrics_evaluation() -> None:
     assert abs(m.rtf - 0.1) < 1e-4
 
 
+
+
+def test_batch_collect_and_output_path_resolution() -> None:
+    with tempfile.TemporaryDirectory(prefix="vcj_batch_paths_") as td:
+        root = Path(td)
+        d1 = root / "dir1"
+        d2 = root / "dir2"
+        out_dir = root / "exports"
+        d1.mkdir()
+        d2.mkdir()
+        v1 = d1 / "sample.mp4"
+        v2 = d2 / "sample.mp4"
+        v3 = d1 / "second.mkv"
+        txt = d1 / "notes.txt"
+        for f in (v1, v2, v3, txt):
+            f.write_bytes(b"0" * 16)
+
+        collected = collect_video_paths([d1, v1, v2, txt])
+        assert collected == [v1.resolve(), v3.resolve(), v2.resolve()]
+
+        # Default (source folder) places outputs next to each source video
+        p1, o1 = resolve_batch_output_paths(v1, output_dir=None)
+        assert p1 == v1.resolve().with_name("sample_keywords.vcj.json")
+        assert o1 == v1.resolve().with_name("sample_keywords_cut.mp4")
+
+        # Custom output folder disambiguates identical stems from different folders
+        used: set[str] = set()
+        cp1, co1 = resolve_batch_output_paths(v1, output_dir=out_dir, used_stems=used)
+        cp2, co2 = resolve_batch_output_paths(v2, output_dir=out_dir, used_stems=used)
+        assert cp1 == out_dir.resolve() / "sample_keywords.vcj.json"
+        assert co1 == out_dir.resolve() / "sample_keywords_cut.mp4"
+        assert cp2 == out_dir.resolve() / "sample_2_keywords.vcj.json"
+        assert co2 == out_dir.resolve() / "sample_2_keywords_cut.mp4"
+
+
+def test_batch_keyword_export_project_and_trimmed_video() -> None:
+    tools = FFmpegTools.resolve(Path(__file__).resolve().parent)
+
+    class _StubScanner:
+        def transcribe_words(self, video_path: Path, **_kwargs):
+            if "hit" in video_path.stem:
+                words = _make_words([
+                    ("Intro", 0.5, 0.9),
+                    ("line.", 1.0, 1.4),
+                    ("This", 3.0, 3.3),
+                    ("is", 3.4, 3.6),
+                    ("important", 3.7, 4.3),
+                    ("now.", 4.4, 4.9),
+                    ("Outro", 8.0, 8.5),
+                ])
+                return 10.0, words, False
+            return 10.0, _make_words([("Nothing", 1.0, 1.5), ("here.", 1.6, 2.0)]), False
+
+    with tempfile.TemporaryDirectory(prefix="vcj_batch_run_") as td:
+        root = Path(td)
+        v_hit = root / "clip_hit.mp4"
+        v_miss = root / "clip_miss.mp4"
+        out_dir = root / "batch_out"
+        for target in (v_hit, v_miss):
+            subprocess.run(
+                [
+                    tools.ffmpeg, "-nostdin", "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=10",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", str(target),
+                ],
+                check=True,
+            )
+
+        cfg = KeywordPresetSettings(
+            keywords=["important"],
+            use_punctuation=False,
+            silence_snap_ms=0,
+            source_mode="speech",
+        )
+        summary = run_batch_keyword_export(
+            [v_hit, v_miss],
+            cfg,
+            tools=tools,
+            output_dir=out_dir,
+            export_mode="Accurate Same-Format",
+            hardware_preference="software",
+            scanner=_StubScanner(),
+        )
+        assert summary.done_count == 1
+        assert summary.no_matches_count == 1
+        assert summary.failed_count == 0
+        assert not summary.cancelled
+
+        r_hit, r_miss = summary.results
+        assert r_hit.status == "done" and r_hit.clips_count == 1
+        assert r_hit.project_path and Path(r_hit.project_path).is_file()
+        assert r_hit.output_video_path and Path(r_hit.output_video_path).is_file()
+        proj = ProjectState.load(Path(r_hit.project_path))
+        assert len(proj.edl.ranges) == 1 and proj.output == str(Path(r_hit.output_video_path).resolve())
+        assert r_miss.status == "no_matches"
+        assert r_miss.project_path is None and r_miss.output_video_path is None
+
+        # Project-only mode: creates .vcj.json ONLY (skips video export)
+        proj_only_dir = root / "proj_only"
+        s_proj = run_batch_keyword_export(
+            [v_hit],
+            cfg,
+            tools=tools,
+            output_dir=proj_only_dir,
+            save_project=True,
+            export_trimmed_video=False,
+            scanner=_StubScanner(),
+        )
+        assert s_proj.done_count == 1
+        rp = s_proj.results[0]
+        assert rp.project_path and Path(rp.project_path).is_file()
+        assert rp.output_video_path is None
+        assert not (proj_only_dir / "clip_hit_keywords_cut.mp4").exists()
+
+        # Video-only mode: exports trimmed .mp4 ONLY (skips .vcj.json)
+        vid_only_dir = root / "vid_only"
+        s_vid = run_batch_keyword_export(
+            [v_hit],
+            cfg,
+            tools=tools,
+            output_dir=vid_only_dir,
+            save_project=False,
+            export_trimmed_video=True,
+            export_mode="Accurate Same-Format",
+            hardware_preference="software",
+            scanner=_StubScanner(),
+        )
+        assert s_vid.done_count == 1
+        rv = s_vid.results[0]
+        assert rv.project_path is None
+        assert rv.output_video_path and Path(rv.output_video_path).is_file()
+        assert not (vid_only_dir / "clip_hit_keywords.vcj.json").exists()
+
+
 def main() -> None:
     test_smart_matching()
+    test_batch_collect_and_output_path_resolution()
+    test_batch_keyword_export_project_and_trimmed_video()
     test_native_durations_and_acoustic_timestamp_refinement()
     test_asr_tiers_hotwords_and_cache_isolation()
     test_audio_preprocess_and_padded_overlap_vad_chunks()

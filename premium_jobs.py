@@ -65,6 +65,11 @@ class JobController(QObject):
     keywordScanProgress = Signal(int, float, str)
     keywordScanFinished = Signal(int, object)
     keywordScanFailed = Signal(int, str)
+    batchItemProgress = Signal(int, int, int, float, str)
+    batchItemFinished = Signal(int, int, object)
+    batchFinished = Signal(int, object)
+    batchFailed = Signal(int, str)
+    batchStateChanged = Signal(bool)
 
     def __init__(self, tools: FFmpegTools, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -73,6 +78,7 @@ class JobController(QObject):
         self._tokens: dict[str, int] = {}
         self._cancels: dict[str, threading.Event] = {}
         self._export_active = False
+        self._batch_active = False
         self._workers: set[_Worker] = set()
 
     def _next_token(self, kind: str) -> int:
@@ -381,6 +387,76 @@ class JobController(QObject):
         # interrupted scan are immediately suppressed and a 2nd scan can start at once.
         self._next_token("keywords")
 
+    def start_batch_keyword_export(
+        self,
+        video_paths: list[str],
+        settings: object,
+        *,
+        output_dir: str = "",
+        save_project: bool = True,
+        export_trimmed_video: bool = True,
+        export_mode: str = "Smart Auto",
+        hardware_preference: str = "auto",
+        deep_validation: bool = False,
+        force_rescan: bool = False,
+    ) -> int:
+        if self._batch_active or self._export_active:
+            return 0
+        self._batch_active = True
+        self.batchStateChanged.emit(True)
+        token = self._next_token("batch_keywords")
+        cancel = self._cancels["batch_keywords"]
+
+        def item_progress(item_idx: int, total: int, frac: float, message: str) -> None:
+            if token == self._tokens.get("batch_keywords"):
+                self.batchItemProgress.emit(token, int(item_idx), int(total), float(frac), str(message))
+
+        def item_done(item_idx: int, item_result: object) -> None:
+            if token == self._tokens.get("batch_keywords"):
+                self.batchItemFinished.emit(token, int(item_idx), item_result)
+
+        def work():
+            from auto_vcj import run_batch_keyword_export
+
+            return run_batch_keyword_export(
+                video_paths=video_paths,
+                settings=settings,
+                tools=self.tools,
+                output_dir=output_dir or None,
+                save_project=save_project,
+                export_trimmed_video=export_trimmed_video,
+                export_mode=export_mode,
+                hardware_preference=hardware_preference,
+                deep_validation=deep_validation,
+                force_rescan=force_rescan,
+                cancel=cancel,
+                item_progress_cb=item_progress,
+                item_done_cb=item_done,
+            )
+
+        def done(result: object) -> None:
+            self._batch_active = False
+            self.batchStateChanged.emit(False)
+            if token == self._tokens.get("batch_keywords"):
+                self.batchFinished.emit(token, result)
+
+        def failed(exc: BaseException) -> None:
+            self._batch_active = False
+            self.batchStateChanged.emit(False)
+            if token == self._tokens.get("batch_keywords"):
+                if isinstance(exc, InterruptedError) or "cancel" in str(exc).lower():
+                    self.batchFailed.emit(token, "Batch processing cancelled")
+                else:
+                    self.batchFailed.emit(token, str(exc))
+
+        self._start(work, done, failed)
+        return token
+
+    def cancel_batch_keyword_export(self) -> None:
+        cancel = self._cancels.get("batch_keywords")
+        if cancel:
+            cancel.set()
+
     def cancel_export(self) -> None:
         cancel = self._cancels.get("export")
         if cancel:
@@ -394,3 +470,7 @@ class JobController(QObject):
     @property
     def export_active(self) -> bool:
         return self._export_active
+
+    @property
+    def batch_active(self) -> bool:
+        return self._batch_active

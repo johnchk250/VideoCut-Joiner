@@ -56,6 +56,37 @@ class KeywordScanResult:
     words: tuple[WordItem, ...] = ()
 
 
+@dataclass(frozen=True)
+class BatchVideoResult:
+    source_path: str
+    status: str  # "done" | "no_matches" | "failed" | "cancelled"
+    clips_count: int = 0
+    kept_duration: float = 0.0
+    source_duration: float = 0.0
+    project_path: Optional[str] = None
+    output_video_path: Optional[str] = None
+    message: str = ""
+    words_count: int = 0
+
+
+@dataclass(frozen=True)
+class BatchJobSummary:
+    results: tuple[BatchVideoResult, ...]
+    cancelled: bool = False
+
+    @property
+    def done_count(self) -> int:
+        return sum(1 for r in self.results if r.status == "done")
+
+    @property
+    def no_matches_count(self) -> int:
+        return sum(1 for r in self.results if r.status == "no_matches")
+
+    @property
+    def failed_count(self) -> int:
+        return sum(1 for r in self.results if r.status == "failed")
+
+
 def default_keyword_project_path(video_path: str | Path) -> Path:
     vp = Path(video_path)
     return vp.with_name(f"{vp.stem}_keywords.vcj.json")
@@ -64,6 +95,63 @@ def default_keyword_project_path(video_path: str | Path) -> Path:
 def default_keyword_output_path(video_path: str | Path) -> Path:
     vp = Path(video_path)
     return vp.with_name(f"{vp.stem}_keywords_cut{vp.suffix or '.mp4'}")
+
+
+def collect_video_paths(paths: Sequence[str | Path]) -> List[Path]:
+    """Expand mixed files and folders into a deduplicated, ordered list of supported videos."""
+    seen: set[str] = set()
+    out: List[Path] = []
+    for raw in paths:
+        if not raw:
+            continue
+        p = Path(raw)
+        candidates: List[Path] = []
+        if p.is_file():
+            if p.suffix.lower() in VIDEO_EXTENSIONS:
+                candidates.append(p)
+        elif p.is_dir():
+            candidates.extend(
+                sorted(c for c in p.iterdir() if c.is_file() and c.suffix.lower() in VIDEO_EXTENSIONS)
+            )
+        for cand in candidates:
+            resolved = cand.resolve()
+            key = str(resolved).casefold()
+            if key not in seen:
+                seen.add(key)
+                out.append(resolved)
+    return out
+
+
+def resolve_batch_output_paths(
+    video_path: str | Path,
+    output_dir: Optional[str | Path] = None,
+    used_stems: Optional[set[str]] = None,
+) -> tuple[Path, Path]:
+    """Return (project_path, output_video_path) for one batch item.
+
+    When output_dir is blank/None, files are placed beside the source video.
+    When output_dir is specified, both files go inside output_dir, disambiguating
+    colliding basenames across different source folders automatically.
+    """
+    vp = Path(video_path).resolve()
+    ext = vp.suffix or ".mp4"
+    target_dir = Path(output_dir).expanduser().resolve() if (output_dir and str(output_dir).strip()) else vp.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    base_stem = vp.stem
+    stem = base_stem
+    if used_stems is not None:
+        counter = 2
+        while f"{str(target_dir).casefold()}|{stem.casefold()}" in used_stems:
+            stem = f"{base_stem}_{counter}"
+            counter += 1
+        used_stems.add(f"{str(target_dir).casefold()}|{stem.casefold()}")
+
+    proj_path = target_dir / f"{stem}_keywords.vcj.json"
+    out_video_path = target_dir / f"{stem}_keywords_cut{ext}"
+    if out_video_path.resolve() == vp:
+        out_video_path = target_dir / f"{stem}_keywords_trimmed{ext}"
+    return proj_path, out_video_path
 
 
 def build_project_from_clips(
@@ -272,6 +360,189 @@ def run_keyword_video_scan(
         )
 
 
+def run_batch_keyword_export(
+    video_paths: Sequence[str | Path],
+    settings: KeywordPresetSettings,
+    tools: Optional[FFmpegTools] = None,
+    *,
+    output_dir: Optional[str | Path] = None,
+    save_project: bool = True,
+    export_trimmed_video: bool = True,
+    export_mode: str = "Smart Auto",
+    hardware_preference: str = "auto",
+    deep_validation: bool = False,
+    force_rescan: bool = False,
+    cancel: Optional[threading.Event] = None,
+    scanner: Optional[OfflineSpeechScanner] = None,
+    punctuator: Optional[OfflinePunctuator] = None,
+    item_progress_cb: Optional[Callable[[int, int, float, str], None]] = None,
+    item_done_cb: Optional[Callable[[int, BatchVideoResult], None]] = None,
+) -> BatchJobSummary:
+    """Process multiple videos sequentially: scan keywords, save .vcj.json, and export trimmed video.
+
+    Videos with zero keyword matches are skipped (no project file or video export created)
+    and recorded with status='no_matches'.
+    """
+    from video_engine import export_video, scan_keyframes
+
+    if not settings.keywords:
+        raise ValueError("Enter at least one keyword to search for.")
+    if not save_project and not export_trimmed_video:
+        raise ValueError("Select at least one output: timestamp project (.vcj.json) or trimmed video export.")
+
+    resolved_tools = tools or FFmpegTools.resolve(Path(__file__).resolve().parent)
+    videos = collect_video_paths(video_paths)
+    if not videos:
+        raise ValueError("Add at least one supported video file to the batch queue.")
+
+    used_stems: set[str] = set()
+    results: List[BatchVideoResult] = []
+    total = len(videos)
+    was_cancelled = False
+
+    for idx, vp in enumerate(videos):
+        if cancel and cancel.is_set():
+            was_cancelled = True
+            res_item = BatchVideoResult(
+                source_path=str(vp),
+                status="cancelled",
+                message="Cancelled",
+            )
+            results.append(res_item)
+            if item_done_cb:
+                item_done_cb(idx, res_item)
+            continue
+
+        def _emit(frac: float, msg: str) -> None:
+            if item_progress_cb:
+                item_progress_cb(idx, total, max(0.0, min(1.0, float(frac))), msg)
+
+        try:
+            _emit(0.02, f"Probing {vp.name}...")
+            media = probe_media(resolved_tools, str(vp))
+
+            scan_span = 0.50 if export_trimmed_video else 0.85
+
+            def _scan_prog(frac: float, msg: str) -> None:
+                _emit(0.05 + scan_span * max(0.0, min(1.0, frac)), msg)
+
+            scan_res = run_keyword_video_scan(
+                vp,
+                settings,
+                ffmpeg_exe=resolved_tools.ffmpeg,
+                ffprobe_exe=resolved_tools.ffprobe,
+                cancel=cancel,
+                progress_cb=_scan_prog,
+                scanner=scanner,
+                punctuator=punctuator,
+                save_project=False,
+                force_rescan=force_rescan,
+                media_info=media,
+            )
+
+            if not scan_res.clips:
+                res_item = BatchVideoResult(
+                    source_path=str(vp),
+                    status="no_matches",
+                    clips_count=0,
+                    kept_duration=0.0,
+                    source_duration=scan_res.duration,
+                    message=f"No matches ({scan_res.words_count:,} words via {scan_res.source_label})",
+                    words_count=scan_res.words_count,
+                )
+                results.append(res_item)
+                _emit(1.0, f"No matches in {vp.name}")
+                if item_done_cb:
+                    item_done_cb(idx, res_item)
+                continue
+
+            proj_path, out_video_path = resolve_batch_output_paths(
+                vp,
+                output_dir=output_dir,
+                used_stems=used_stems,
+            )
+
+            saved_proj_str: Optional[str] = None
+            if save_project:
+                _emit(0.57 if export_trimmed_video else 0.94, f"Saving timestamp project {proj_path.name}...")
+                project = build_project_from_clips(
+                    vp,
+                    scan_res.clips,
+                    scan_res.duration,
+                    output_path=out_video_path,
+                    export_mode=export_mode,
+                )
+                project.save(proj_path)
+                saved_proj_str = str(proj_path)
+
+            saved_video_str: Optional[str] = None
+            done_msg = f"Saved project ({len(scan_res.clips)} clip(s))"
+            done_name = proj_path.name
+
+            if export_trimmed_video:
+                keyframes: Optional[List[float]] = None
+                if export_mode != "Accurate Same-Format":
+                    _emit(0.60, f"Scanning keyframes for {vp.name}...")
+                    keyframes = scan_keyframes(resolved_tools, media, cancel_event=cancel)
+
+                def _export_prog(frac: float, msg: str) -> None:
+                    _emit(0.65 + 0.35 * max(0.0, min(1.0, frac)), msg)
+
+                _emit(0.65, f"Exporting {out_video_path.name}...")
+                export_res = export_video(
+                    resolved_tools,
+                    media,
+                    [c.time_range for c in scan_res.clips],
+                    str(out_video_path),
+                    requested_mode=export_mode,
+                    keyframes=keyframes,
+                    progress=_export_prog,
+                    cancel_event=cancel,
+                    hardware_preference=hardware_preference,
+                    deep_validation=deep_validation,
+                )
+                saved_video_str = str(out_video_path)
+                done_msg = f"Exported via {export_res.used_mode} ({len(scan_res.clips)} clip(s))"
+                done_name = out_video_path.name
+
+            kept_dur = sum(c.duration for c in scan_res.clips)
+            res_item = BatchVideoResult(
+                source_path=str(vp),
+                status="done",
+                clips_count=len(scan_res.clips),
+                kept_duration=round(kept_dur, 3),
+                source_duration=scan_res.duration,
+                project_path=saved_proj_str,
+                output_video_path=saved_video_str,
+                message=done_msg,
+                words_count=scan_res.words_count,
+            )
+            results.append(res_item)
+            _emit(1.0, f"Done: {done_name}")
+            if item_done_cb:
+                item_done_cb(idx, res_item)
+        except BaseException as exc:
+            is_cancel = isinstance(exc, InterruptedError) or (cancel is not None and cancel.is_set()) or ("cancel" in str(exc).lower())
+            if is_cancel:
+                was_cancelled = True
+                res_item = BatchVideoResult(
+                    source_path=str(vp),
+                    status="cancelled",
+                    message="Cancelled",
+                )
+            else:
+                res_item = BatchVideoResult(
+                    source_path=str(vp),
+                    status="failed",
+                    message=str(exc) or exc.__class__.__name__,
+                )
+            results.append(res_item)
+            if item_done_cb:
+                item_done_cb(idx, res_item)
+
+    return BatchJobSummary(results=tuple(results), cancelled=was_cancelled)
+
+
 def _iter_videos(target: Path) -> List[Path]:
     if target.is_file():
         return [target]
@@ -330,6 +601,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Disable FFmpeg speech normalization/high-pass audio preprocessing before VAD",
     )
     parser.add_argument(
+        "--output-dir",
+        default="",
+        help="Optional output folder for generated .vcj.json projects and exported videos (default: source folder)",
+    )
+    parser.add_argument(
         "--export",
         action="store_true",
         help="Also export the trimmed keep-mode video immediately using FFmpeg Smart Auto",
@@ -367,6 +643,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"Keywords ({'Smart Match' if settings.smart_match else 'Exact'}): {', '.join(settings.keywords)}")
     print(f"Scanning {len(videos)} video(s)...\n")
 
+    used_stems: set[str] = set()
+    custom_out_dir = args.output_dir.strip() or None
     for index, vp in enumerate(videos, 1):
         print(f"[{index}/{len(videos)}] {vp.name}")
 
@@ -382,13 +660,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ffmpeg_exe=tools.ffmpeg,
                 ffprobe_exe=tools.ffprobe,
                 progress_cb=_prog,
+                save_project=False,
                 media_info=media,
             )
             sys.stdout.write("\n")
             if not res.clips:
                 print(f"  -> No matching keywords found ({res.words_count} words via {res.source_label}).\n")
                 continue
-            print(f"  -> {len(res.clips)} clip(s) via {res.source_label}, saved to: {res.project_path}")
+            proj_path, out_path = resolve_batch_output_paths(vp, output_dir=custom_out_dir, used_stems=used_stems)
+            build_project_from_clips(vp, res.clips, res.duration, output_path=out_path).save(proj_path)
+            print(f"  -> {len(res.clips)} clip(s) via {res.source_label}, saved to: {proj_path}")
             for i, clip in enumerate(res.clips, 1):
                 kw_str = ", ".join(clip.keywords)
                 print(f"     {i:2d}. {format_time(clip.start)} -> {format_time(clip.end)}  [{kw_str}]  {clip.sentence_text}")
@@ -396,7 +677,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 from video_engine import export_video, scan_keyframes
 
                 keyframes = scan_keyframes(tools, media)
-                out_path = default_keyword_output_path(vp)
                 export_video(
                     tools,
                     media,
