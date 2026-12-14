@@ -1,2 +1,2 @@
-VideoCut Joiner Premium 2.1
-Build: Premium editor + offline keyword auto-cut + batch scanning + sentence clips
+VideoCut Joiner Premium 2.2
+Build: Fixed offline speech VAD/ASR + subtitle scanning + 2nd-scan & section selection overhaul

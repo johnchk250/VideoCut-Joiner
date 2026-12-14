@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFrame,
@@ -18,50 +19,76 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
 )
 
-from auto_vcj import KeywordScanResult, default_keyword_project_path
-from keyword_scanner import KeywordPresetSettings, models_status, parse_queries
+from auto_vcj import KeywordScanResult
+from keyword_scanner import (
+    KeywordPresetSettings,
+    SubtitleSource,
+    is_audio_non_english,
+    list_subtitle_sources,
+    models_status,
+    parse_queries,
+)
 from sentence_segmenter import SentenceClip
 from video_engine import format_time
 
 
 class KeywordScanDialog(QDialog):
-    """Interactive dialog for offline English keyword detection & natural sentence cutting."""
+    """Non-blocking interactive dialog for offline keyword detection & section selection."""
 
-    scanRequested = Signal(object)  # KeywordPresetSettings
+    scanRequested = Signal(object, bool)  # KeywordPresetSettings, force_rescan
     cancelRequested = Signal()
     seekRequested = Signal(float)
-    applyClipsRequested = Signal(list, bool)  # list[SentenceClip], auto_save_vcj
+    previewClipRequested = Signal(float, float)  # start, end
+    stopPreviewRequested = Signal()
+    applyClipsRequested = Signal(list, bool, bool)  # list[SentenceClip], auto_save_vcj, append
 
     def __init__(
         self,
         video_path: str,
         parent=None,
         settings: Optional[KeywordPresetSettings] = None,
+        media_info: object = None,
+        existing_range_count: int = 0,
+        ffprobe_exe: Optional[str] = None,
     ) -> None:
         super().__init__(parent)
         self.video_path = video_path
+        self.media_info = media_info
+        self.ffprobe_exe = ffprobe_exe
         self.settings = settings or KeywordPresetSettings.load()
+        self._existing_range_count = max(0, int(existing_range_count))
+        self._subtitle_sources: list[SubtitleSource] = []
         self._clips: list[SentenceClip] = []
         self._scanning = False
+        self._export_active = False
+        self._updating_table = False
 
-        self.setWindowTitle("Auto-Find Keywords (Offline English)")
-        self.resize(860, 620)
-        self.setMinimumSize(720, 520)
+        self.setModal(False)
+        self.setWindowFlag(Qt.WindowType.Window, True)
+        self.setWindowTitle("Auto-Find Keywords & Section Selection")
+        self.resize(960, 700)
+        self.setMinimumSize(780, 650)
         self._build_ui()
         self._load_settings_into_ui()
+        self._populate_source_options(preserve_mode=self.settings.source_mode)
+        self._refresh_source_summary()
         self._refresh_model_badge()
+        self._sync_controls_enabled()
+        self._update_selection_summary()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
 
+        # ---- Header ----
         header = QHBoxLayout()
         title = QLabel("Auto-Find Keywords & Cut Natural Sentences")
         title.setObjectName("sectionTitle")
@@ -72,18 +99,20 @@ class KeywordScanDialog(QDialog):
         header.addWidget(self.model_badge)
         root.addLayout(header)
 
-        source_lbl = QLabel(f"Video: {Path(self.video_path).name}")
-        source_lbl.setObjectName("muted")
-        root.addWidget(source_lbl)
+        self.source_lbl = QLabel()
+        self.source_lbl.setObjectName("muted")
+        self.source_lbl.setWordWrap(True)
+        root.addWidget(self.source_lbl)
 
         # ---- Keyword & Settings Card ----
         cfg_card = QFrame()
         cfg_card.setObjectName("card")
+        cfg_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         cfg_layout = QVBoxLayout(cfg_card)
         cfg_layout.setContentsMargins(12, 10, 12, 10)
         cfg_layout.setSpacing(8)
 
-        kw_label = QLabel("Fixed keywords (separate 3–4 words or phrases with commas)")
+        kw_label = QLabel("KEYWORDS (separate multiple words or phrases with commas; press Enter to scan)")
         kw_label.setObjectName("eyebrow")
         cfg_layout.addWidget(kw_label)
 
@@ -91,25 +120,50 @@ class KeywordScanDialog(QDialog):
         kw_row.setSpacing(8)
         self.keywords_edit = QLineEdit()
         self.keywords_edit.setPlaceholderText("e.g., important, summary, takeaway, conclusion")
+        self.keywords_edit.returnPressed.connect(self._on_keywords_return_pressed)
         kw_row.addWidget(self.keywords_edit, 1)
-        self.save_preset_btn = QPushButton("Save Preset")
+
+        self.clear_kw_btn = self._button("Clear", self._clear_keywords_clicked)
+        self.clear_kw_btn.setToolTip("Clear keyword input to enter a new keyword")
+        kw_row.addWidget(self.clear_kw_btn)
+
+        self.save_preset_btn = self._button("Save Preset", self._save_preset_clicked)
         self.save_preset_btn.setToolTip("Save these keywords and options as your permanent default")
-        self.save_preset_btn.clicked.connect(self._save_preset_clicked)
         kw_row.addWidget(self.save_preset_btn)
         cfg_layout.addLayout(kw_row)
 
-        toggles_row = QHBoxLayout()
-        toggles_row.setSpacing(14)
+        source_row = QHBoxLayout()
+        source_row.setSpacing(10)
+        source_title = QLabel("Scan source:")
+        source_row.addWidget(source_title)
+        self.source_combo = QComboBox()
+        self.source_combo.setMinimumWidth(260)
+        self.source_combo.setToolTip(
+            "Auto uses Offline English Speech AI for English audio, or English subtitles automatically when audio is non-English"
+        )
+        self.source_combo.currentIndexChanged.connect(self._source_selection_changed)
+        source_row.addWidget(self.source_combo, 1)
+
+        self.force_rescan_cb = QCheckBox("Force fresh speech scan")
+        self.force_rescan_cb.setToolTip("Ignore cached word timestamps and re-transcribe audio from scratch")
+        source_row.addWidget(self.force_rescan_cb)
+        cfg_layout.addLayout(source_row)
+
+        toggles_grid = QGridLayout()
+        toggles_grid.setHorizontalSpacing(18)
+        toggles_grid.setVerticalSpacing(4)
         self.smart_match_cb = QCheckBox("Smart Match (plurals, homophones, accents)")
-        self.punct_cb = QCheckBox("Offline punctuation sentence detection")
-        self.snap_cb = QCheckBox("Silence-trough audio snap")
-        self.autosave_cb = QCheckBox("Auto-save .vcj.json")
-        toggles_row.addWidget(self.smart_match_cb)
-        toggles_row.addWidget(self.punct_cb)
-        toggles_row.addWidget(self.snap_cb)
-        toggles_row.addWidget(self.autosave_cb)
-        toggles_row.addStretch(1)
-        cfg_layout.addLayout(toggles_row)
+        self.punct_cb = QCheckBox("Sentence punctuation")
+        self.punct_cb.toggled.connect(self._refresh_model_badge)
+        self.snap_cb = QCheckBox("Silence-trough snap")
+        self.snap_cb.toggled.connect(self._sync_controls_enabled)
+        self.autosave_cb = QCheckBox("Auto-save .vcj.json on Apply")
+        toggles_grid.addWidget(self.smart_match_cb, 0, 0)
+        toggles_grid.addWidget(self.punct_cb, 0, 1)
+        toggles_grid.addWidget(self.snap_cb, 1, 0)
+        toggles_grid.addWidget(self.autosave_cb, 1, 1)
+        toggles_grid.setColumnStretch(2, 1)
+        cfg_layout.addLayout(toggles_grid)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -119,7 +173,7 @@ class KeywordScanDialog(QDialog):
         self.buffer_spin.setRange(0.0, 10.0)
         self.buffer_spin.setSingleStep(0.5)
         self.buffer_spin.setSuffix(" s")
-        self.buffer_spin.setToolTip("Added before/after a keyword if no surrounding words exist")
+        self.buffer_spin.setToolTip("Added before/after an isolated keyword when no surrounding words exist")
 
         self.pad_spin = QDoubleSpinBox()
         self.pad_spin.setRange(0.0, 2.0)
@@ -143,10 +197,13 @@ class KeywordScanDialog(QDialog):
         self.merge_spin.setToolTip("Merge clips closer than this gap into one continuous clip")
 
         self.snap_spin = QSpinBox()
-        self.snap_spin.setRange(0, 400)
+        self.snap_spin.setRange(25, 400)
         self.snap_spin.setSingleStep(25)
         self.snap_spin.setSuffix(" ms")
-        self.snap_spin.setToolTip("Audio search window for snapping edges to quietest frame")
+        self.snap_spin.setToolTip("Audio search window for snapping edges to the quietest frame")
+
+        for spin in (self.buffer_spin, self.pad_spin, self.pause_spin, self.merge_spin, self.snap_spin):
+            spin.setMinimumHeight(28)
 
         grid.addWidget(QLabel("Isolated buffer:"), 0, 0)
         grid.addWidget(self.buffer_spin, 0, 1)
@@ -165,15 +222,13 @@ class KeywordScanDialog(QDialog):
         # ---- Progress & Scan Controls ----
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(8)
-        self.scan_btn = QPushButton("Scan Video for Keywords")
+        self.scan_btn = self._button("Scan Video for Keywords", self._start_scan_clicked)
         self.scan_btn.setObjectName("primary")
-        self.scan_btn.clicked.connect(self._start_scan_clicked)
         ctrl_row.addWidget(self.scan_btn)
 
-        self.cancel_btn = QPushButton("Cancel Scan")
+        self.cancel_btn = self._button("Cancel Scan", self._cancel_clicked)
         self.cancel_btn.setObjectName("danger")
         self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self._cancel_clicked)
         ctrl_row.addWidget(self.cancel_btn)
 
         self.progress_bar = QProgressBar()
@@ -183,44 +238,170 @@ class KeywordScanDialog(QDialog):
         root.addLayout(ctrl_row)
 
         self.status_label = QLabel(
-            "Ready. First scan downloads ~118 MB of offline English models once; future runs are 100% offline."
+            "Ready. Enter keywords and click Scan — subsequent scans on the same video reuse cached speech timestamps."
         )
         self.status_label.setObjectName("muted")
+        self.status_label.setWordWrap(True)
         root.addWidget(self.status_label)
 
+        # ---- Section Selection & Preview Toolbar ----
+        sel_row = QHBoxLayout()
+        sel_row.setSpacing(6)
+        self.select_all_btn = self._button("Select All", lambda: self._set_all_checked(True))
+        self.select_none_btn = self._button("Select None", lambda: self._set_all_checked(False))
+        self.invert_sel_btn = self._button("Invert", self._invert_checked)
+        self.preview_btn = self._button("Preview Clip", self._preview_selected_row)
+        self.preview_btn.setToolTip("Seek and play the highlighted clip from start to end in the video player")
+        self.stop_preview_btn = self._button("Stop", self._stop_preview_clicked)
+        self.stop_preview_btn.setToolTip("Pause clip preview playback")
+        sel_row.addWidget(self.select_all_btn)
+        sel_row.addWidget(self.select_none_btn)
+        sel_row.addWidget(self.invert_sel_btn)
+        sel_row.addSpacing(10)
+        sel_row.addWidget(self.preview_btn)
+        sel_row.addWidget(self.stop_preview_btn)
+        sel_row.addStretch(1)
+
+        self.selection_summary_label = QLabel("No clips detected yet")
+        self.selection_summary_label.setObjectName("muted")
+        sel_row.addWidget(self.selection_summary_label)
+        root.addLayout(sel_row)
+
         # ---- Detected Sentence Clips Table ----
-        self.results_table = QTableWidget(0, 6)
-        self.results_table.setHorizontalHeaderLabels(["Keep", "#", "Start", "End", "Keyword", "Detected Sentence"])
+        self.results_table = QTableWidget(0, 7)
+        self.results_table.setMinimumHeight(140)
+        self.results_table.setHorizontalHeaderLabels(
+            ["Keep", "#", "Start", "End", "Len", "Keyword", "Detected Sentence"]
+        )
         hdr = self.results_table.horizontalHeader()
-        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        for col in range(6):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.results_table.verticalHeader().setVisible(False)
+        self.results_table.verticalHeader().setDefaultSectionSize(28)
         self.results_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.results_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.results_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.results_table.cellDoubleClicked.connect(self._row_double_clicked)
+        self.results_table.itemChanged.connect(self._table_item_changed)
+        self.results_table.itemSelectionChanged.connect(self._sync_controls_enabled)
         root.addWidget(self.results_table, 1)
 
-        # ---- Footer Actions ----
+        # ---- Footer Guidance & Actions ----
+        self.summary_label = QLabel(
+            "Double-click a row (or click Preview Clip) to watch it, uncheck unwanted clips, then Add or Replace on the timeline."
+        )
+        self.summary_label.setObjectName("muted")
+        self.summary_label.setWordWrap(True)
+        root.addWidget(self.summary_label)
+
         footer = QHBoxLayout()
         footer.setSpacing(8)
-        self.summary_label = QLabel("Double-click any detected row to jump the video player to that sentence.")
-        self.summary_label.setObjectName("muted")
-        footer.addWidget(self.summary_label, 1)
+        footer.addStretch(1)
 
-        self.apply_btn = QPushButton("Apply to Timeline (Keep Mode)")
+        self.add_timeline_btn = self._button("Add to Timeline", lambda: self._apply_clicked(append=True))
+        self.add_timeline_btn.setObjectName("primary")
+        self.add_timeline_btn.setToolTip(
+            "Merge selected clips into the current timeline without removing existing sections"
+        )
+        footer.addWidget(self.add_timeline_btn)
+
+        self.apply_btn = self._button("Apply to Timeline (Keep Mode)", lambda: self._apply_clicked(append=False))
         self.apply_btn.setObjectName("primary")
-        self.apply_btn.setEnabled(False)
-        self.apply_btn.clicked.connect(self._apply_clicked)
+        self.apply_btn.setToolTip("Replace timeline sections with the selected clips in Keep mode")
         footer.addWidget(self.apply_btn)
 
-        self.close_btn = QPushButton("Close")
-        self.close_btn.clicked.connect(self.close)
+        self.close_btn = self._button("Close", self.close)
         footer.addWidget(self.close_btn)
         root.addLayout(footer)
+
+    @staticmethod
+    def _button(label: str, slot) -> QPushButton:
+        btn = QPushButton(label)
+        btn.setAutoDefault(False)
+        btn.setDefault(False)
+        btn.clicked.connect(slot)
+        return btn
+
+    def set_video_context(
+        self,
+        video_path: str,
+        media_info: object = None,
+        existing_range_count: int = 0,
+        ffprobe_exe: Optional[str] = None,
+    ) -> None:
+        """Reset dialog state cleanly when the main window opens a different video."""
+        self.video_path = video_path
+        self.media_info = media_info
+        self.ffprobe_exe = ffprobe_exe
+        self._existing_range_count = max(0, int(existing_range_count))
+        self._scanning = False
+        self._clear_results()
+        self.progress_bar.setValue(0)
+        self._populate_source_options(preserve_mode=self.settings.source_mode)
+        self._refresh_source_summary()
+        self._refresh_model_badge()
+        self.status_label.setText(
+            "Video switched. Enter keywords and click Scan Video for Keywords."
+        )
+        self._sync_controls_enabled()
+        self._update_selection_summary()
+
+    def set_existing_range_count(self, count: int) -> None:
+        self._existing_range_count = max(0, int(count))
+        self._update_selection_summary()
+
+    def set_export_active(self, active: bool) -> None:
+        self._export_active = bool(active)
+        self._sync_controls_enabled()
+
+    def _populate_source_options(self, preserve_mode: str = "auto") -> None:
+        self.source_combo.blockSignals(True)
+        self.source_combo.clear()
+        self._subtitle_sources = list_subtitle_sources(
+            Path(self.video_path),
+            media_info=self.media_info,
+            ffprobe_exe=self.ffprobe_exe,
+        )
+        non_eng_audio = is_audio_non_english(self.media_info) if self.media_info is not None else False
+        eng_sub = next((s for s in self._subtitle_sources if s.is_english), None)
+
+        if non_eng_audio and eng_sub is not None:
+            auto_label = "Auto (English Subtitles — instant)"
+        else:
+            auto_label = "Auto (Offline English Speech AI)"
+        self.source_combo.addItem(auto_label, "auto")
+        self.source_combo.addItem("Speech (Offline English AI)", "speech")
+        for sub in self._subtitle_sources:
+            self.source_combo.addItem(f"{sub.label} [Instant]", sub.spec)
+
+        idx = self.source_combo.findData(preserve_mode)
+        if idx < 0:
+            # If saved preset referenced a subtitle stream from another video, fall back to Auto
+            idx = 0
+        self.source_combo.setCurrentIndex(idx)
+        self.source_combo.blockSignals(False)
+
+    def _refresh_source_summary(self) -> None:
+        name = Path(self.video_path).name
+        notes: list[str] = [f"Video: {name}"]
+        if self.media_info is not None:
+            if not getattr(self.media_info, "has_audio", True):
+                notes.append("No audio track")
+            elif is_audio_non_english(self.media_info):
+                audio_langs = sorted({
+                    str(getattr(s, "language", "") or "").upper()
+                    for s in getattr(self.media_info, "streams", ())
+                    if getattr(s, "codec_type", "") == "audio" and getattr(s, "language", "")
+                })
+                lang_str = "/".join(audio_langs) or "Non-English"
+                if any(s.is_english for s in self._subtitle_sources):
+                    notes.append(f"Audio: {lang_str} • English subtitles available (instant)")
+                else:
+                    notes.append(f"Audio: {lang_str} (Speech AI is English-only)")
+            elif self._subtitle_sources:
+                notes.append(f"{len(self._subtitle_sources)} subtitle track(s) also available")
+        self.source_lbl.setText("   •   ".join(notes))
 
     def _load_settings_into_ui(self) -> None:
         self.keywords_edit.setText(", ".join(self.settings.keywords))
@@ -235,6 +416,7 @@ class KeywordScanDialog(QDialog):
         self.snap_spin.setValue(self.settings.silence_snap_ms if self.settings.silence_snap_ms > 0 else 150)
 
     def current_settings(self) -> KeywordPresetSettings:
+        source_mode = str(self.source_combo.currentData() or "auto")
         return KeywordPresetSettings(
             keywords=parse_queries(self.keywords_edit.text()),
             smart_match=self.smart_match_cb.isChecked(),
@@ -246,85 +428,205 @@ class KeywordScanDialog(QDialog):
             merge_gap_sec=round(float(self.merge_spin.value()), 2),
             silence_snap_ms=int(self.snap_spin.value()) if self.snap_cb.isChecked() else 0,
             auto_save_project=self.autosave_cb.isChecked(),
+            source_mode=source_mode,
         )
 
+    def _uses_subtitles_now(self) -> bool:
+        mode = str(self.source_combo.currentData() or "auto")
+        if mode.startswith(("sub:", "subfile:")) or mode == "subtitles":
+            return True
+        if mode == "auto":
+            has_audio = getattr(self.media_info, "has_audio", True) if self.media_info is not None else True
+            if not has_audio and self._subtitle_sources:
+                return True
+            if self.media_info is not None and is_audio_non_english(self.media_info):
+                return any(s.is_english for s in self._subtitle_sources)
+        return False
+
+    def _source_selection_changed(self) -> None:
+        self._refresh_model_badge()
+        self._sync_controls_enabled()
+
     def _refresh_model_badge(self) -> None:
+        if self._uses_subtitles_now():
+            self.model_badge.setText("Subtitle Source (Instant)")
+            return
         st = models_status(include_punctuation=self.punct_cb.isChecked())
         if st["ready"]:
             self.model_badge.setText("Offline Models Ready")
         else:
             self.model_badge.setText("Models Auto-Download (~118 MB)")
 
+    def _clear_keywords_clicked(self) -> None:
+        self.keywords_edit.clear()
+        self.keywords_edit.setFocus()
+
     def _save_preset_clicked(self) -> None:
         cfg = self.current_settings()
+        # Persist generic source modes ("auto"/"speech"/"subtitles") rather than video-specific stream specs
+        if cfg.source_mode.startswith(("sub:", "subfile:")):
+            cfg.source_mode = "auto"
         cfg.save()
         self.settings = cfg
         self.status_label.setText(f"Saved default preset ({len(cfg.keywords)} keyword(s)).")
 
+    def _on_keywords_return_pressed(self) -> None:
+        if not self._scanning and not self._export_active:
+            self._start_scan_clicked()
+
+    def _clear_results(self) -> None:
+        self._clips = []
+        self._updating_table = True
+        self.results_table.setRowCount(0)
+        self._updating_table = False
+
     def _start_scan_clicked(self) -> None:
+        if self._scanning or self._export_active:
+            return
         cfg = self.current_settings()
         if not cfg.keywords:
             QMessageBox.information(self, "Auto-Find Keywords", "Enter at least one keyword first.")
             self.keywords_edit.setFocus()
             return
-        cfg.save()
+        # Save preset with portable source_mode
+        saved_cfg = KeywordPresetSettings.from_dict(cfg.to_dict())
+        if saved_cfg.source_mode.startswith(("sub:", "subfile:")):
+            saved_cfg.source_mode = "auto"
+        saved_cfg.save()
         self.settings = cfg
+
+        force_rescan = self.force_rescan_cb.isChecked() and not self._uses_subtitles_now()
+        self.stopPreviewRequested.emit()
+        self._clear_results()
         self._set_scanning(True)
         self.progress_bar.setValue(2)
-        self.status_label.setText("Starting offline keyword scan...")
-        self.scanRequested.emit(cfg)
+        kw_preview = ", ".join(cfg.keywords)
+        self.status_label.setText(f"Starting keyword scan for: {kw_preview}...")
+        self._update_selection_summary()
+        self.scanRequested.emit(cfg, force_rescan)
 
     def _cancel_clicked(self) -> None:
-        self.cancel_btn.setEnabled(False)
-        self.status_label.setText("Cancelling scan...")
+        if not self._scanning:
+            return
         self.cancelRequested.emit()
+        self._set_scanning(False)
+        self.progress_bar.setValue(0)
+        self.status_label.setText("Scan cancelled — enter keywords and click Scan anytime.")
+        self._update_selection_summary()
 
     def _set_scanning(self, active: bool) -> None:
-        self._scanning = active
-        self.scan_btn.setEnabled(not active)
-        self.cancel_btn.setEnabled(active)
-        self.keywords_edit.setEnabled(not active)
-        self.save_preset_btn.setEnabled(not active)
-        self.apply_btn.setEnabled(not active and bool(self._clips))
+        self._scanning = bool(active)
+        self._sync_controls_enabled()
+
+    def _sync_controls_enabled(self) -> None:
+        locked = self._scanning or self._export_active
+        using_subs = self._uses_subtitles_now()
+        has_clips = bool(self._clips)
+        selected_row = self.results_table.currentRow()
+        has_row_focus = has_clips and 0 <= selected_row < len(self._clips)
+        checked_count = len(self.selected_clips())
+
+        self.scan_btn.setEnabled(not locked)
+        self.cancel_btn.setEnabled(self._scanning)
+        self.keywords_edit.setEnabled(not locked)
+        self.clear_kw_btn.setEnabled(not locked)
+        self.save_preset_btn.setEnabled(not locked)
+        self.source_combo.setEnabled(not locked)
+        self.force_rescan_cb.setEnabled(not locked and not using_subs)
+        self.smart_match_cb.setEnabled(not locked)
+        self.punct_cb.setEnabled(not locked)
+        self.snap_cb.setEnabled(not locked)
+        self.autosave_cb.setEnabled(not locked)
+        self.buffer_spin.setEnabled(not locked)
+        self.pad_spin.setEnabled(not locked)
+        self.pause_spin.setEnabled(not locked)
+        self.merge_spin.setEnabled(not locked)
+        self.snap_spin.setEnabled(not locked and self.snap_cb.isChecked())
+
+        self.results_table.setEnabled(not self._scanning)
+        self.select_all_btn.setEnabled(not self._scanning and has_clips)
+        self.select_none_btn.setEnabled(not self._scanning and has_clips)
+        self.invert_sel_btn.setEnabled(not self._scanning and has_clips)
+        self.preview_btn.setEnabled(not self._scanning and has_row_focus)
+        self.stop_preview_btn.setEnabled(not self._scanning and has_clips)
+
+        can_apply = (not locked) and checked_count > 0
+        self.apply_btn.setEnabled(can_apply)
+        self.add_timeline_btn.setEnabled(can_apply)
 
     def on_scan_progress(self, fraction: float, message: str) -> None:
+        if not self._scanning:
+            return
         self.progress_bar.setValue(max(0, min(100, int(round(fraction * 100)))))
         self.status_label.setText(message)
 
     def on_scan_finished(self, result: KeywordScanResult) -> None:
         self._clips = list(result.clips)
+        self.force_rescan_cb.setChecked(False)
         self._set_scanning(False)
         self._refresh_model_badge()
         self.progress_bar.setValue(100)
         self._populate_table()
+
+        kw_str = ", ".join(result.keywords_searched or self.settings.keywords)
+        source_note = result.source_label or ("Subtitles" if result.source_used == "subtitles" else "Offline Speech AI")
+        cache_note = " (cached)" if result.from_cache else ""
+
         if not self._clips:
             self.status_label.setText(
-                f"Scan complete ({result.words_count} words indexed) — no matches found for your keywords."
+                f"Scan complete via {source_note}{cache_note}: {result.words_count:,} words indexed — "
+                f"no matches found for [{kw_str}]."
             )
-            self.summary_label.setText("Try enabling Smart Match or adjusting your keyword list.")
+            if result.words_count == 0 and result.source_used == "speech":
+                self.summary_label.setText(
+                    "No speech words were recognized. If this video has subtitles, switch Scan source to Subtitles above."
+                )
+            else:
+                self.summary_label.setText(
+                    "Try enabling Smart Match, checking spelling, switching Scan source, or entering another keyword."
+                )
+            self._update_selection_summary()
             return
 
-        cache_note = " (from cache)" if result.from_cache else ""
-        proj_note = f" • Saved {Path(result.project_path).name}" if result.project_path else ""
         self.status_label.setText(
-            f"Found {len(self._clips)} sentence clip(s) from {result.raw_matches_count} match(es){cache_note}{proj_note}"
+            f"Found {len(self._clips)} section clip(s) from {result.raw_matches_count} match(es) for [{kw_str}] "
+            f"via {source_note}{cache_note} ({result.words_count:,} words indexed)"
         )
         self.summary_label.setText(
-            "Uncheck any unwanted rows, double-click to preview in player, or click Apply to Timeline."
+            "Double-click a row (or click Preview Clip) to watch it, uncheck unwanted clips, then Add or Replace on the timeline."
         )
+        if self.results_table.rowCount() > 0:
+            self.results_table.selectRow(0)
+        self._update_selection_summary()
 
     def on_scan_failed(self, message: str) -> None:
         self._set_scanning(False)
         self._refresh_model_badge()
+        self.progress_bar.setValue(0)
         self.status_label.setText(f"Scan stopped: {message}")
+        self._update_selection_summary()
         if "cancel" not in message.lower():
             QMessageBox.warning(self, "Auto-Find Keywords", message)
 
+    def on_clips_applied(self, applied_count: int, total_ranges: int, appended: bool, saved_note: str = "") -> None:
+        self._existing_range_count = max(0, int(total_ranges))
+        verb = "Added" if appended else "Applied"
+        self.status_label.setText(
+            f"{verb} {applied_count} clip(s) to timeline ({total_ranges} total range(s) in Keep mode){saved_note}"
+        )
+        self.summary_label.setText(
+            "Timeline updated! Enter another keyword above to scan again and add more sections, or click Close."
+        )
+        self._update_selection_summary()
+
     def _populate_table(self) -> None:
+        self._updating_table = True
         self.results_table.setRowCount(len(self._clips))
         for row, clip in enumerate(self._clips):
             keep_item = QTableWidgetItem()
-            keep_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            keep_item.setFlags(
+                Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            )
             keep_item.setCheckState(Qt.CheckState.Checked)
             self.results_table.setItem(row, 0, keep_item)
 
@@ -332,16 +634,25 @@ class KeywordScanDialog(QDialog):
             idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.results_table.setItem(row, 1, idx_item)
 
-            start_item = QTableWidgetItem(format_time(clip.start))
+            start_item = QTableWidgetItem(format_time(clip.start, with_ms=False))
+            start_item.setToolTip(format_time(clip.start))
             start_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.results_table.setItem(row, 2, start_item)
 
-            end_item = QTableWidgetItem(format_time(clip.end))
+            end_item = QTableWidgetItem(format_time(clip.end, with_ms=False))
+            end_item.setToolTip(format_time(clip.end))
             end_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.results_table.setItem(row, 3, end_item)
 
+            dur_s = clip.duration
+            dur_str = f"{dur_s:.1f}s" if dur_s < 60.0 else f"{int(dur_s // 60)}m {int(round(dur_s % 60)):02d}s"
+            dur_item = QTableWidgetItem(dur_str)
+            dur_item.setToolTip(format_time(dur_s))
+            dur_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.results_table.setItem(row, 4, dur_item)
+
             kw_item = QTableWidgetItem(", ".join(clip.keywords))
-            self.results_table.setItem(row, 4, kw_item)
+            self.results_table.setItem(row, 5, kw_item)
 
             note_suffix = ""
             if clip.used_left_fallback or clip.used_right_fallback:
@@ -353,22 +664,122 @@ class KeywordScanDialog(QDialog):
                 note_suffix = f"  [+buffer {'+'.join(sides)}]"
             sent_item = QTableWidgetItem(f"{clip.sentence_text}{note_suffix}")
             sent_item.setToolTip(clip.sentence_text)
-            self.results_table.setItem(row, 5, sent_item)
+            self.results_table.setItem(row, 6, sent_item)
+        self._updating_table = False
+        self._update_selection_summary()
 
-        self.apply_btn.setEnabled(bool(self._clips))
-
-    def _row_double_clicked(self, row: int, _col: int) -> None:
-        if 0 <= row < len(self._clips):
-            self.seekRequested.emit(self._clips[row].start)
-
-    def _apply_clicked(self) -> None:
+    def selected_clips(self) -> list[SentenceClip]:
         selected: list[SentenceClip] = []
         for row, clip in enumerate(self._clips):
             item = self.results_table.item(row, 0)
             if item is not None and item.checkState() == Qt.CheckState.Checked:
                 selected.append(clip)
+        return selected
+
+    def _table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._updating_table or item.column() != 0:
+            return
+        self._update_selection_summary()
+
+    def _set_all_checked(self, checked: bool) -> None:
+        if not self._clips:
+            return
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        self._updating_table = True
+        for row in range(self.results_table.rowCount()):
+            item = self.results_table.item(row, 0)
+            if item is not None:
+                item.setCheckState(state)
+        self._updating_table = False
+        self._update_selection_summary()
+
+    def _invert_checked(self) -> None:
+        if not self._clips:
+            return
+        self._updating_table = True
+        for row in range(self.results_table.rowCount()):
+            item = self.results_table.item(row, 0)
+            if item is not None:
+                new_state = (
+                    Qt.CheckState.Unchecked
+                    if item.checkState() == Qt.CheckState.Checked
+                    else Qt.CheckState.Checked
+                )
+                item.setCheckState(new_state)
+        self._updating_table = False
+        self._update_selection_summary()
+
+    def _update_selection_summary(self) -> None:
+        total = len(self._clips)
+        selected = self.selected_clips()
+        count = len(selected)
+        total_dur = sum(c.duration for c in selected)
+
+        if total == 0:
+            self.selection_summary_label.setText("No clips detected")
+        else:
+            self.selection_summary_label.setText(
+                f"{count} / {total} selected • {format_time(total_dur)}"
+            )
+
+        has_existing = self._existing_range_count > 0
+        self.add_timeline_btn.setVisible(has_existing)
+        if has_existing:
+            self.add_timeline_btn.setObjectName("primary")
+            self.apply_btn.setObjectName("")
+            self.add_timeline_btn.setText(
+                f"Add {count} Clip(s) to Timeline" if count else "Add to Timeline"
+            )
+            self.apply_btn.setText(
+                f"Replace Timeline ({count})" if count else "Replace Timeline"
+            )
+        else:
+            self.apply_btn.setObjectName("primary")
+            self.apply_btn.setText(
+                f"Apply {count} Clip(s) (Keep Mode)" if count else "Apply to Timeline (Keep Mode)"
+            )
+        for btn in (self.add_timeline_btn, self.apply_btn):
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        self._sync_controls_enabled()
+
+    def _preview_row(self, row: int) -> None:
+        if 0 <= row < len(self._clips):
+            clip = self._clips[row]
+            self.previewClipRequested.emit(clip.start, clip.end)
+            self.status_label.setText(
+                f"Previewing clip #{row + 1}: {format_time(clip.start)} → {format_time(clip.end)}  [{', '.join(clip.keywords)}]"
+            )
+
+    def _row_double_clicked(self, row: int, col: int) -> None:
+        if col == 0:
+            return
+        self._preview_row(row)
+
+    def _preview_selected_row(self) -> None:
+        row = self.results_table.currentRow()
+        if row < 0 and self._clips:
+            row = 0
+            self.results_table.selectRow(0)
+        self._preview_row(row)
+
+    def _stop_preview_clicked(self) -> None:
+        self.stopPreviewRequested.emit()
+
+    def _apply_clicked(self, append: bool = False) -> None:
+        if self._scanning or self._export_active:
+            return
+        selected = self.selected_clips()
         if not selected:
             QMessageBox.information(self, "Auto-Find Keywords", "Select at least one clip to apply.")
             return
-        self.applyClipsRequested.emit(selected, self.autosave_cb.isChecked())
-        self.accept()
+        self.stopPreviewRequested.emit()
+        self.applyClipsRequested.emit(selected, self.autosave_cb.isChecked(), bool(append))
+
+    def closeEvent(self, event) -> None:
+        self.stopPreviewRequested.emit()
+        if self._scanning:
+            self.cancelRequested.emit()
+            self._scanning = False
+        super().closeEvent(event)

@@ -59,7 +59,7 @@ from video_engine import (
 
 
 APP_NAME = "VideoCut Joiner Premium"
-APP_VERSION = "2.1"
+APP_VERSION = "2.2"
 UI_LAYOUT_VERSION = 3
 SEEK_STEP_SECONDS = 5.0
 APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -320,8 +320,9 @@ class PremiumMainWindow(QMainWindow):
         self.selected_range = -1
         self.scene_markers: list[float] = []
         self.black_ranges: list[TimeRange] = []
-        self.undo_stack: list[EditDecisionList] = []
-        self.redo_stack: list[EditDecisionList] = []
+        self.undo_stack: list[tuple[EditDecisionList, dict]] = []
+        self.redo_stack: list[tuple[EditDecisionList, dict]] = []
+        self._clip_preview_end: float | None = None
         self._loading_token = 0
         self._keyframe_token = 0
         self._asset_token = 0
@@ -1057,6 +1058,7 @@ class PremiumMainWindow(QMainWindow):
 
         self.edit_lock_widgets = [
             self.open_button, self.load_project_button, self.save_project_button,
+            self.keywords_button,
             self.seeker_back_button, self.seek_slider, self.seeker_forward_button,
             self.position_edit, self.in_edit, self.out_edit,
             self.set_in_button, self.set_out_button, self.frame_back_button,
@@ -1092,21 +1094,28 @@ class PremiumMainWindow(QMainWindow):
     def _bind_shortcuts(self) -> None:
         self._shortcuts = []
 
-        def bind(sequence: str, function) -> None:
+        def bind(sequence: str, function, *, ignore_in_text: bool = False) -> None:
             shortcut = QShortcut(QKeySequence(sequence), self)
-            shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
-            shortcut.activated.connect(function)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            if ignore_in_text:
+                def _guarded(fn=function) -> None:
+                    if self._is_typing_in_text_field():
+                        return
+                    fn()
+                shortcut.activated.connect(_guarded)
+            else:
+                shortcut.activated.connect(function)
             self._shortcuts.append(shortcut)
 
-        bind("Space", self.toggle_playback)
-        bind("I", self.set_in)
-        bind("O", self.set_out)
-        bind("A", self.add_range)
-        bind("Delete", self.delete_selected_ranges)
+        bind("Space", self.toggle_playback, ignore_in_text=True)
+        bind("I", self.set_in, ignore_in_text=True)
+        bind("O", self.set_out, ignore_in_text=True)
+        bind("A", self.add_range, ignore_in_text=True)
+        bind("Delete", self.delete_selected_ranges, ignore_in_text=True)
         bind("Ctrl+Z", self.undo)
         bind("Ctrl+Y", self.redo)
-        bind(",", lambda: self.frame_step(-1))
-        bind(".", lambda: self.frame_step(1))
+        bind(",", lambda: self.frame_step(-1), ignore_in_text=True)
+        bind(".", lambda: self.frame_step(1), ignore_in_text=True)
         bind("Ctrl+O", self.open_video)
         bind("Ctrl+S", self.save_project)
         bind("Ctrl+K", self.open_keyword_finder)
@@ -1226,6 +1235,9 @@ class PremiumMainWindow(QMainWindow):
         """Win32 fallback for arrow keys while an embedded VLC child HWND has OS focus."""
         if os.name != "nt" or not self.isVisible() or not self.media or self.jobs.export_active:
             return
+        active_win = QApplication.activeWindow()
+        if active_win is not None and active_win is not self:
+            return
         if self._is_typing_in_output_field():
             return
         try:
@@ -1306,6 +1318,8 @@ class PremiumMainWindow(QMainWindow):
         self.media = media
         pending = self.pending_project
         self.pending_project = None
+        self.jobs.cancel_keyword_scan()
+        self._clip_preview_end = None
         self.undo_stack.clear()
         self.redo_stack.clear()
         self.keyframes = []
@@ -1360,6 +1374,13 @@ class PremiumMainWindow(QMainWindow):
         self.seek_to(self.current_position, smooth=False)
         self._refresh_ranges()
         self._refresh_streams()
+        if self._keyword_dialog is not None:
+            self._keyword_dialog.set_video_context(
+                media.path,
+                media_info=media,
+                existing_range_count=len(self.project.edl.ranges),
+                ffprobe_exe=self.tools.ffprobe,
+            )
         self.video_surface.setFocus()
         self.status_label.setText("Source loaded — analyzing smart export")
         self.job_label.setText("")
@@ -1523,6 +1544,7 @@ class PremiumMainWindow(QMainWindow):
         self._play_button_playing = playing
 
     def toggle_playback(self) -> None:
+        self._clip_preview_end = None
         self.video_surface.setFocus()
         if not self.media:
             return
@@ -1569,10 +1591,63 @@ class PremiumMainWindow(QMainWindow):
             if value >= 0 and self.player.is_playing():
                 self._set_position(value, seek_player=False, smooth=False)
                 self._set_play_button(True)
+                if self._clip_preview_end is not None and value >= self._clip_preview_end:
+                    stop_at = self._clip_preview_end
+                    self._clip_preview_end = None
+                    self.player.pause(True)
+                    self._set_position(stop_at, seek_player=False, smooth=False)
+                    self._set_play_button(False)
             elif self.player.state() != 1:
                 self._set_play_button(False)
+                if self._clip_preview_end is not None and self.player.state() in {5, 6}:
+                    self._clip_preview_end = None
         except (EmbeddedPlayerError, OSError):
             pass
+
+    def preview_clip(self, start: float, end: float) -> None:
+        """Seek to start, highlight [start..end] on timeline, and play until end."""
+        if not self.media:
+            return
+        start_c = min(max(0.0, float(start)), self.media.duration)
+        end_c = min(max(start_c, float(end)), self.media.duration)
+        self.in_point = start_c
+        self.out_point = end_c
+        self.in_edit.setText(format_time(start_c))
+        self.out_edit.setText(format_time(end_c))
+        self.timeline.set_markers(start_c, end_c)
+        self._sync_seeker_overlays()
+
+        self._clip_preview_end = end_c if end_c > start_c + 0.05 else None
+        self._last_seek_wallclock = time.monotonic()
+        self._set_position(start_c, seek_player=True, smooth=False)
+
+        if not self.player or not self.player.loaded:
+            return
+        try:
+            if self.player.state() in {0, 5, 6, 7}:
+                self.player.stop()
+                self.player.play()
+                QTimer.singleShot(50, lambda s=start_c: self._resume_after_restart(s))
+            else:
+                if not self.player.is_playing():
+                    self.player.play()
+                    self.player.disable_child_hwnd_input()
+                QTimer.singleShot(35, lambda s=start_c: self.player and self.player.seek(s))
+            self._set_play_button(True)
+        except (EmbeddedPlayerError, OSError) as exc:
+            self._clip_preview_end = None
+            self.status_label.setText(str(exc))
+
+    def stop_clip_preview(self) -> None:
+        """Stop any active keyword-clip preview playback."""
+        was_previewing = self._clip_preview_end is not None
+        self._clip_preview_end = None
+        if was_previewing and self.player and self.player.loaded and self.player.is_playing():
+            try:
+                self.player.pause(True)
+                self._set_play_button(False)
+            except (EmbeddedPlayerError, OSError):
+                pass
 
     def _sync_position_from_player(self) -> None:
         """Only sync from the player clock while actively playing outside a seek burst."""
@@ -1602,6 +1677,7 @@ class PremiumMainWindow(QMainWindow):
         )
 
     def seek_to(self, position: float, smooth: bool = False) -> None:
+        self._clip_preview_end = None
         self._last_seek_wallclock = time.monotonic()
         self._set_position(position, seek_player=True, smooth=smooth)
 
@@ -1819,15 +1895,28 @@ class PremiumMainWindow(QMainWindow):
         self._apply_edl(new_edl, record_undo=True)
         self.status_label.setText("Range added — Ctrl+Z to undo")
 
-    def _apply_edl(self, edl: EditDecisionList, record_undo: bool) -> None:
-        if not self.media or edl == self.project.edl:
+    def _apply_edl(
+        self,
+        edl: EditDecisionList,
+        record_undo: bool,
+        range_meta: dict | None = None,
+    ) -> None:
+        if not self.media:
+            return
+        if range_meta is None:
+            from sentence_segmenter import merge_range_metadata
+
+            next_meta = merge_range_metadata(edl.ranges, existing_meta=self.project.range_meta)
+        else:
+            next_meta = dict(range_meta)
+        if edl == self.project.edl and next_meta == (self.project.range_meta or {}):
             return
         if record_undo:
-            self.undo_stack.append(self.project.edl)
+            self.undo_stack.append((self.project.edl, dict(self.project.range_meta or {})))
             if len(self.undo_stack) > 200:
                 del self.undo_stack[:40]
             self.redo_stack.clear()
-        self.project = replace(self.project, edl=edl)
+        self.project = replace(self.project, edl=edl, range_meta=next_meta)
         self.selected_range = min(self.selected_range, len(edl.ranges) - 1)
         self._refresh_ranges()
         self._schedule_autosave()
@@ -1844,6 +1933,9 @@ class PremiumMainWindow(QMainWindow):
         rows = sorted({item.row() for item in self.range_table.selectedItems()})
         self.selected_range = rows[0] if rows else -1
         self.timeline.set_ranges(self.project.edl.ranges, self.project.edl.remove_marked, self.selected_range)
+        self.delete_button.setEnabled(
+            bool(self.media) and not self.jobs.export_active and (bool(rows) or 0 <= self.selected_range < len(self.project.edl.ranges))
+        )
 
     def _timeline_range_selected(self, index: int) -> None:
         self.selected_range = index
@@ -1852,8 +1944,20 @@ class PremiumMainWindow(QMainWindow):
     def _timeline_boundary_changed(self, index: int, start: float, end: float) -> None:
         if not self.media:
             return
+        old_ranges = self.project.edl.ranges
+        updated_meta = dict(self.project.range_meta or {})
+        if 0 <= index < len(old_ranges):
+            old_item = old_ranges[index]
+            old_key = f"{old_item.start:.3f}-{old_item.end:.3f}"
+            if old_key in updated_meta:
+                entry = updated_meta.pop(old_key)
+                clamped = TimeRange(start, end).clamped(self.media.duration)
+                updated_meta[f"{clamped.start:.3f}-{clamped.end:.3f}"] = entry
         new_edl = self.project.edl.replace_range(index, TimeRange(start, end), self.media.duration)
-        self._apply_edl(new_edl, record_undo=True)
+        from sentence_segmenter import merge_range_metadata
+
+        final_meta = merge_range_metadata(new_edl.ranges, existing_meta=updated_meta)
+        self._apply_edl(new_edl, record_undo=True, range_meta=final_meta)
         self.status_label.setText("Range boundary updated")
 
     def _timeline_range_created(self, start: float, end: float) -> None:
@@ -1882,6 +1986,8 @@ class PremiumMainWindow(QMainWindow):
         if not self.media:
             return
         rows = sorted({item.row() for item in self.range_table.selectedItems()})
+        if not rows and 0 <= self.selected_range < len(self.project.edl.ranges):
+            rows = [self.selected_range]
         if not rows:
             return
         self._apply_edl(self.project.edl.delete_indices(rows, self.media.duration), record_undo=True)
@@ -1889,14 +1995,16 @@ class PremiumMainWindow(QMainWindow):
     def clear_ranges(self) -> None:
         self.video_surface.setFocus()
         if self.media and self.project.edl.ranges:
-            self._apply_edl(self.project.edl.with_ranges((), self.media.duration), record_undo=True)
+            self._apply_edl(self.project.edl.with_ranges((), self.media.duration), record_undo=True, range_meta={})
 
     def undo(self) -> None:
         self.video_surface.setFocus()
         if not self.media or not self.undo_stack:
             return
-        self.redo_stack.append(self.project.edl)
-        self.project = replace(self.project, edl=self.undo_stack.pop())
+        self.redo_stack.append((self.project.edl, dict(self.project.range_meta or {})))
+        prev_edl, prev_meta = self.undo_stack.pop()
+        self.project = replace(self.project, edl=prev_edl, range_meta=dict(prev_meta))
+        self.selected_range = min(self.selected_range, len(prev_edl.ranges) - 1)
         self._refresh_ranges()
         self._schedule_autosave()
         self.status_label.setText("Edit undone")
@@ -1905,14 +2013,20 @@ class PremiumMainWindow(QMainWindow):
         self.video_surface.setFocus()
         if not self.media or not self.redo_stack:
             return
-        self.undo_stack.append(self.project.edl)
-        self.project = replace(self.project, edl=self.redo_stack.pop())
+        self.undo_stack.append((self.project.edl, dict(self.project.range_meta or {})))
+        next_edl, next_meta = self.redo_stack.pop()
+        self.project = replace(self.project, edl=next_edl, range_meta=dict(next_meta))
+        self.selected_range = min(self.selected_range, len(next_edl.ranges) - 1)
         self._refresh_ranges()
         self._schedule_autosave()
         self.status_label.setText("Edit restored")
 
     def _refresh_ranges(self) -> None:
         ranges = self.project.edl.ranges
+        if not ranges:
+            self.selected_range = -1
+        elif self.selected_range >= len(ranges):
+            self.selected_range = len(ranges) - 1
         self.range_table.blockSignals(True)
         self.range_table.setRowCount(len(ranges))
         range_meta = self.project.range_meta or {}
@@ -1933,6 +2047,10 @@ class PremiumMainWindow(QMainWindow):
                 if tooltip:
                     cell.setToolTip(tooltip)
                 self.range_table.setItem(row, column, cell)
+        if 0 <= self.selected_range < len(ranges):
+            self.range_table.selectRow(self.selected_range)
+        else:
+            self.range_table.clearSelection()
         self.range_table.blockSignals(False)
         action = "removed" if self.project.edl.remove_marked else "kept"
         self.range_summary.setText(f"{len(ranges)} ranges • {format_time(total_duration(ranges))} {action}")
@@ -1941,8 +2059,13 @@ class PremiumMainWindow(QMainWindow):
         self.mode_summary_label.setText("Remove marked" if self.project.edl.remove_marked else "Keep marked")
         self.timeline.set_ranges(ranges, self.project.edl.remove_marked, self.selected_range)
         self._sync_seeker_overlays()
-        self.undo_button.setEnabled(bool(self.undo_stack) and not self.jobs.export_active)
-        self.redo_button.setEnabled(bool(self.redo_stack) and not self.jobs.export_active)
+        can_edit = bool(self.media) and not self.jobs.export_active
+        self.undo_button.setEnabled(bool(self.undo_stack) and can_edit)
+        self.redo_button.setEnabled(bool(self.redo_stack) and can_edit)
+        self.delete_button.setEnabled(can_edit and 0 <= self.selected_range < len(ranges))
+        self.clear_button.setEnabled(can_edit and bool(ranges))
+        if self._keyword_dialog is not None:
+            self._keyword_dialog.set_existing_range_count(len(ranges))
         self._refresh_export_plan()
 
     # ------------------------------ timeline -----------------------------
@@ -2165,6 +2288,8 @@ class PremiumMainWindow(QMainWindow):
         self.volume_slider.setEnabled(True)
         self.export_progress.setVisible(active)
         self.cancel_export_button.setVisible(active)
+        if self._keyword_dialog is not None:
+            self._keyword_dialog.set_export_active(active)
         if not active:
             self._set_editor_enabled(self.media is not None)
             self._refresh_ranges()
@@ -2302,31 +2427,58 @@ class PremiumMainWindow(QMainWindow):
         from keyword_dialog import KeywordScanDialog
 
         if self._keyword_dialog is not None:
-            try:
-                self._keyword_dialog.close()
-            except Exception:
-                pass
-            self._keyword_dialog = None
+            self._keyword_dialog.set_existing_range_count(len(self.project.edl.ranges))
+            self._keyword_dialog.set_export_active(self.jobs.export_active)
+            self._keyword_dialog.show()
+            self._keyword_dialog.raise_()
+            self._keyword_dialog.activateWindow()
+            self._keyword_dialog.keywords_edit.setFocus()
+            return
 
-        dlg = KeywordScanDialog(self.media.path, parent=self)
+        dlg = KeywordScanDialog(
+            self.media.path,
+            parent=self,
+            media_info=self.media,
+            existing_range_count=len(self.project.edl.ranges),
+            ffprobe_exe=self.tools.ffprobe,
+        )
         dlg.scanRequested.connect(self._keyword_scan_requested)
         dlg.cancelRequested.connect(self._keyword_scan_cancelled)
         dlg.seekRequested.connect(lambda sec: self.seek_to(sec, smooth=False))
+        dlg.previewClipRequested.connect(self.preview_clip)
+        dlg.stopPreviewRequested.connect(self.stop_clip_preview)
         dlg.applyClipsRequested.connect(self._apply_keyword_clips)
+        dlg.finished.connect(self._keyword_dialog_closed)
         self._keyword_dialog = dlg
-        dlg.exec()
-        self.jobs.cancel_keyword_scan()
-        self._keyword_dialog = None
-        self.video_surface.setFocus()
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        dlg.keywords_edit.setFocus()
 
-    def _keyword_scan_requested(self, settings) -> None:
-        if not self.media:
+    def _keyword_dialog_closed(self, _result: int = 0) -> None:
+        self.stop_clip_preview()
+        self.jobs.cancel_keyword_scan()
+        dlg = self._keyword_dialog
+        self._keyword_dialog = None
+        if dlg is not None:
+            dlg.deleteLater()
+        if not self._closing:
+            self.video_surface.setFocus()
+
+    def _keyword_scan_requested(self, settings, force_rescan: bool = False) -> None:
+        if not self.media or self.jobs.export_active:
             return
-        self._keyword_token = self.jobs.start_keyword_scan(self.media.path, settings)
+        self._keyword_token = self.jobs.start_keyword_scan(
+            self.media.path,
+            settings,
+            force_rescan=bool(force_rescan),
+            media_info=self.media,
+        )
         self.status_label.setText("Scanning video for keywords...")
 
     def _keyword_scan_cancelled(self) -> None:
         self.jobs.cancel_keyword_scan()
+        self.status_label.setText("Keyword scan cancelled")
 
     def _keyword_scan_progress(self, token: int, fraction: float, message: str) -> None:
         if token != self._keyword_token:
@@ -2338,7 +2490,9 @@ class PremiumMainWindow(QMainWindow):
     def _keyword_scan_finished(self, token: int, result) -> None:
         if token != self._keyword_token:
             return
-        self.status_label.setText(f"Keyword scan finished: {len(result.clips)} sentence clip(s) found")
+        self.status_label.setText(
+            f"Keyword scan finished: {len(result.clips)} sentence clip(s) found ({result.words_count:,} words)"
+        )
         if self._keyword_dialog is not None:
             self._keyword_dialog.on_scan_finished(result)
 
@@ -2349,37 +2503,52 @@ class PremiumMainWindow(QMainWindow):
         if self._keyword_dialog is not None:
             self._keyword_dialog.on_scan_failed(message)
 
-    def _apply_keyword_clips(self, clips: list, auto_save_vcj: bool) -> None:
-        if not self.media or not clips:
+    def _apply_keyword_clips(self, clips: list, auto_save_vcj: bool, append: bool = False) -> None:
+        if not self.media or not clips or self.jobs.export_active:
             return
         from auto_vcj import default_keyword_project_path
-        from sentence_segmenter import range_meta_key
+        from sentence_segmenter import merge_range_metadata
 
         new_ranges = [clip.time_range for clip in clips]
-        meta = {range_meta_key(clip.start, clip.end): clip.metadata_entry() for clip in clips}
-        new_edl = EditDecisionList(remove_marked=False).with_ranges(new_ranges, self.media.duration)
-        self.undo_stack.append(self.project.edl)
-        self.redo_stack.clear()
-        self.project = replace(self.project, edl=new_edl, range_meta=meta)
-        self.selected_range = 0 if new_edl.ranges else -1
-        self._refresh_ranges()
+        if append and self.project.edl.ranges:
+            combined_ranges = (*self.project.edl.ranges, *new_ranges)
+            existing_meta = self.project.range_meta
+        else:
+            combined_ranges = tuple(new_ranges)
+            existing_meta = None
+
+        new_edl = EditDecisionList(remove_marked=False).with_ranges(combined_ranges, self.media.duration)
+        meta = merge_range_metadata(new_edl.ranges, existing_meta=existing_meta, new_clips=clips)
+        self._apply_edl(new_edl, record_undo=True, range_meta=meta)
+
         if new_edl.ranges:
-            self.seek_to(new_edl.ranges[0].start, smooth=False)
-        self._schedule_autosave()
+            target_start = clips[0].time_range.clamped(self.media.duration).start
+            best_idx = 0
+            for idx, r in enumerate(new_edl.ranges):
+                if r.start <= target_start <= r.end + 0.02:
+                    best_idx = idx
+                    break
+            self.selected_range = best_idx
+            self._refresh_ranges()
+            self.seek_to(new_edl.ranges[best_idx].start, smooth=False)
 
         saved_msg = ""
         if auto_save_vcj:
             try:
                 proj_path = default_keyword_project_path(self.media.path)
-                self.project.save(proj_path)
+                to_save = replace(self.project, position=self.current_position)
+                to_save.save(proj_path)
                 self.project_path = proj_path
                 saved_msg = f" • Saved {proj_path.name}"
             except OSError as exc:
                 saved_msg = f" • Project save warning: {exc}"
 
+        verb = "Added" if append else "Loaded"
         self.status_label.setText(
-            f"Loaded {len(new_edl.ranges)} keyword sentence clip(s) in Keep mode{saved_msg}"
+            f"{verb} {len(clips)} keyword clip(s) ({len(new_edl.ranges)} total in Keep mode){saved_msg}"
         )
+        if self._keyword_dialog is not None:
+            self._keyword_dialog.on_clips_applied(len(clips), len(new_edl.ranges), append, saved_msg)
 
     # ----------------------------- utilities -----------------------------
 
@@ -2396,6 +2565,8 @@ class PremiumMainWindow(QMainWindow):
         if enabled:
             self.undo_button.setEnabled(bool(self.undo_stack))
             self.redo_button.setEnabled(bool(self.redo_stack))
+            self.delete_button.setEnabled(0 <= self.selected_range < len(self.project.edl.ranges))
+            self.clear_button.setEnabled(bool(self.project.edl.ranges))
 
     @staticmethod
     def _set_combo_data(combo: QComboBox, value: str) -> None:
@@ -2462,6 +2633,13 @@ class PremiumMainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._closing = True
+        self._clip_preview_end = None
+        if self._keyword_dialog is not None:
+            try:
+                self._keyword_dialog.close()
+            except Exception:
+                pass
+            self._keyword_dialog = None
         self._smooth_seek_timer.stop()
         self._player_seek_timer.stop()
         app = QApplication.instance()

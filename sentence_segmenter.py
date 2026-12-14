@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import difflib
 import re
+import shutil
+import subprocess
 import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -16,6 +18,7 @@ from keyword_scanner import (
     PUNCT_MODEL,
     PUNCT_VOCAB,
     WordItem,
+    _subprocess_kwargs,
     ensure_models_downloaded,
     find_keyword_matches,
 )
@@ -57,13 +60,119 @@ def range_meta_key(start: float, end: float) -> str:
     return f"{start:.3f}-{end:.3f}"
 
 
+def _parse_range_meta_key(key: str) -> Optional[Tuple[float, float]]:
+    parts = str(key).split("-")
+    if len(parts) != 2:
+        return None
+    try:
+        s, e = float(parts[0]), float(parts[1])
+        return (s, e) if e >= s else None
+    except ValueError:
+        return None
+
+
+def merge_range_metadata(
+    normalized_ranges: Sequence[TimeRange],
+    existing_meta: Optional[Dict[str, dict]] = None,
+    new_clips: Sequence[SentenceClip] = (),
+) -> Dict[str, dict]:
+    """Attach & merge keyword/sentence metadata onto final normalized TimeRanges."""
+    parsed_existing: List[Tuple[float, float, dict]] = []
+    if isinstance(existing_meta, dict):
+        for raw_key, entry in existing_meta.items():
+            if not isinstance(entry, dict):
+                continue
+            bounds = _parse_range_meta_key(raw_key)
+            if bounds is not None:
+                parsed_existing.append((bounds[0], bounds[1], entry))
+
+    merged_meta: Dict[str, dict] = {}
+    for item in normalized_ranges:
+        keywords: List[str] = []
+        matched: List[str] = []
+        sentences: List[str] = []
+        left_fb = False
+        right_fb = False
+
+        def absorb(entry: dict) -> None:
+            nonlocal left_fb, right_fb
+            for kw in entry.get("keywords") or ():
+                kw_s = str(kw).strip()
+                if kw_s and kw_s not in keywords:
+                    keywords.append(kw_s)
+            for mt in entry.get("matched") or ():
+                mt_s = str(mt).strip()
+                if mt_s and mt_s not in matched:
+                    matched.append(mt_s)
+            sent = str(entry.get("sentence") or "").strip()
+            if sent and sent not in sentences and all(sent not in s for s in sentences):
+                sentences.append(sent)
+            left_fb = left_fb or bool(entry.get("left_fallback"))
+            right_fb = right_fb or bool(entry.get("right_fallback"))
+
+        # Check existing metadata entries that overlap this normalized range
+        for s0, e0, entry in parsed_existing:
+            if e0 >= item.start - 0.02 and s0 <= item.end + 0.02:
+                absorb(entry)
+
+        # Check new clips that overlap this normalized range
+        for clip in new_clips:
+            if clip.end >= item.start - 0.02 and clip.start <= item.end + 0.02:
+                absorb(clip.metadata_entry())
+
+        if keywords or sentences:
+            merged_meta[range_meta_key(item.start, item.end)] = {
+                "keywords": keywords,
+                "matched": matched,
+                "sentence": " ".join(sentences).strip(),
+                "left_fallback": left_fb,
+                "right_fallback": right_fb,
+            }
+    return merged_meta
+
+
 class OfflinePunctuator:
-    """Lazy-loaded offline English punctuation restorer using sherpa-onnx."""
+    """Lazy-loaded thread-safe offline English punctuation restorer using sherpa-onnx."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._punct = None
-        self._failed = False
+
+    def ensure_loaded(
+        self,
+        cancel: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> bool:
+        if cancel and cancel.is_set():
+            raise InterruptedError("Scan cancelled.")
+        with self._lock:
+            if self._punct is not None:
+                return True
+            try:
+                ensure_models_downloaded(
+                    include_punctuation=True,
+                    cancel=cancel,
+                    progress_cb=progress_cb,
+                )
+                import sherpa_onnx
+
+                model_cfg = sherpa_onnx.OnlinePunctuationModelConfig(
+                    cnn_bilstm=str(PUNCT_MODEL),
+                    bpe_vocab=str(PUNCT_VOCAB),
+                    num_threads=1,
+                    debug=False,
+                    provider="cpu",
+                )
+                try:
+                    cfg = sherpa_onnx.OnlinePunctuationConfig(model_config=model_cfg)
+                except TypeError:
+                    cfg = sherpa_onnx.OnlinePunctuationConfig(model=model_cfg)
+                self._punct = sherpa_onnx.OnlinePunctuation(cfg)
+                return True
+            except InterruptedError:
+                raise
+            except Exception:
+                return False
 
     def restore(
         self,
@@ -71,43 +180,21 @@ class OfflinePunctuator:
         cancel: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> Optional[str]:
-        if not text.strip() or self._failed:
+        if cancel and cancel.is_set():
+            raise InterruptedError("Scan cancelled.")
+        if not text.strip():
+            return None
+        if not self.ensure_loaded(cancel=cancel, progress_cb=progress_cb):
             return None
         with self._lock:
-            if self._punct is None and not self._failed:
-                try:
-                    ensure_models_downloaded(
-                        include_punctuation=True,
-                        cancel=cancel,
-                        progress_cb=progress_cb,
-                    )
-                    import sherpa_onnx
-
-                    model_cfg = sherpa_onnx.OnlinePunctuationModelConfig(
-                        cnn_bilstm=str(PUNCT_MODEL),
-                        bpe_vocab=str(PUNCT_VOCAB),
-                        num_threads=1,
-                        debug=False,
-                        provider="cpu",
-                    )
-                    try:
-                        cfg = sherpa_onnx.OnlinePunctuationConfig(model_config=model_cfg)
-                    except TypeError:
-                        cfg = sherpa_onnx.OnlinePunctuationConfig(model=model_cfg)
-                    self._punct = sherpa_onnx.OnlinePunctuation(cfg)
-                except InterruptedError:
-                    raise
-                except Exception:
-                    self._failed = True
-                    return None
-        if self._punct is None:
-            return None
-        try:
-            if hasattr(self._punct, "add_punctuation_with_case"):
-                return str(self._punct.add_punctuation_with_case(text))
-            return str(self._punct.add_punctuation(text))
-        except Exception:
-            return None
+            if self._punct is None:
+                return None
+            try:
+                if hasattr(self._punct, "add_punctuation_with_case"):
+                    return str(self._punct.add_punctuation_with_case(text))
+                return str(self._punct.add_punctuation(text))
+            except Exception:
+                return None
 
 
 def align_punctuation_to_words(words: Sequence[WordItem], punctuated_text: str) -> List[str]:
@@ -129,7 +216,7 @@ def align_punctuation_to_words(words: Sequence[WordItem], punctuated_text: str) 
     orig_norms = [w.norm for w in words]
     punct_norms = [re.sub(r"[^a-z0-9]", "", t.lower()) for t in ptoks]
 
-    if len(ptoks) == len(words):
+    if len(ptoks) == len(words) and orig_norms == punct_norms:
         return ptoks
 
     matcher = difflib.SequenceMatcher(None, orig_norms, punct_norms, autojunk=False)
@@ -180,6 +267,34 @@ def _speech_block_bounds(
     return lo, hi
 
 
+def _find_quietest_in_samples(
+    samples: np.ndarray,
+    sr: int,
+    start_sec: float,
+    target_sec: float,
+    min_sec: float,
+    max_sec: float,
+    frame_ms: int = 20,
+) -> float:
+    frame_len = max(1, int(sr * frame_ms / 1000.0))
+    if samples.size < frame_len:
+        return target_sec
+    step = max(1, frame_len // 2)
+    best_rms = float("inf")
+    best_pos = target_sec
+    for offset in range(0, samples.size - frame_len + 1, step):
+        window = samples[offset : offset + frame_len]
+        rms = float(np.sqrt(np.mean(window * window)))
+        center_sec = start_sec + (offset + frame_len * 0.5) / float(sr)
+        if center_sec < min_sec or center_sec > max_sec:
+            continue
+        score = rms + 1e-4 * abs(center_sec - target_sec)
+        if score < best_rms:
+            best_rms = score
+            best_pos = center_sec
+    return max(min_sec, min(max_sec, best_pos))
+
+
 def snap_time_to_quietest_frame(
     wav_path: Optional[Path],
     target_sec: float,
@@ -209,19 +324,80 @@ def snap_time_to_quietest_frame(
             wf.setpos(start_idx)
             raw = wf.readframes(count)
         samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        step = max(1, frame_len // 2)
-        best_rms = float("inf")
-        best_pos = target_sec
-        for offset in range(0, samples.size - frame_len + 1, step):
-            window = samples[offset : offset + frame_len]
-            rms = float(np.sqrt(np.mean(window * window)))
-            center_sec = (start_idx + offset + frame_len * 0.5) / float(sr)
-            # Slight tie-breaker toward original target timestamp when equally silent
-            score = rms + 1e-4 * abs(center_sec - target_sec)
-            if score < best_rms:
-                best_rms = score
-                best_pos = center_sec
-        return max(min_sec, min(max_sec, best_pos))
+        return _find_quietest_in_samples(
+            samples,
+            sr=sr,
+            start_sec=start_idx / float(sr),
+            target_sec=target_sec,
+            min_sec=min_sec,
+            max_sec=max_sec,
+            frame_ms=frame_ms,
+        )
+    except Exception:
+        return target_sec
+
+
+def snap_time_from_media(
+    video_path: Optional[Path],
+    ffmpeg_exe: Optional[str],
+    target_sec: float,
+    min_sec: float,
+    max_sec: float,
+    snap_ms: int = 150,
+    frame_ms: int = 20,
+    audio_stream_index: Optional[int] = None,
+    cancel: Optional[threading.Event] = None,
+) -> float:
+    """Fast targeted silence snapping via short FFmpeg PCM slice (avoids full-video WAV decode)."""
+    if cancel and cancel.is_set():
+        raise InterruptedError("Scan cancelled.")
+    if not video_path or not video_path.exists() or snap_ms <= 0:
+        return target_sec
+    lo = max(min_sec, target_sec - snap_ms / 1000.0)
+    hi = min(max_sec, target_sec + snap_ms / 1000.0)
+    span = hi - lo
+    if span < (frame_ms / 1000.0):
+        return target_sec
+
+    exe = ffmpeg_exe or shutil.which("ffmpeg")
+    if not exe:
+        return target_sec
+
+    cmd = [
+        exe,
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{max(0.0, lo):.3f}",
+        "-t",
+        f"{span + 0.04:.3f}",
+        "-i",
+        str(video_path),
+    ]
+    if audio_stream_index is not None:
+        cmd.extend(["-map", f"0:{audio_stream_index}"])
+    cmd.extend(["-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=5,
+            **_subprocess_kwargs(),
+        )
+        if proc.returncode != 0 or len(proc.stdout) < 64:
+            return target_sec
+        usable_bytes = (len(proc.stdout) // 2) * 2
+        samples = np.frombuffer(proc.stdout[:usable_bytes], dtype=np.int16).astype(np.float32) / 32768.0
+        return _find_quietest_in_samples(
+            samples,
+            sr=16000,
+            start_sec=max(0.0, lo),
+            target_sec=target_sec,
+            min_sec=min_sec,
+            max_sec=max_sec,
+            frame_ms=frame_ms,
+        )
     except Exception:
         return target_sec
 
@@ -233,20 +409,28 @@ def build_sentence_clips(
     matches: Optional[Sequence[KeywordMatch]] = None,
     punctuate_fn: Optional[Callable[[str], Optional[str]]] = None,
     wav_path: Optional[Path] = None,
+    video_path: Optional[Path] = None,
+    ffmpeg_exe: Optional[str] = None,
+    audio_stream_index: Optional[int] = None,
+    cancel: Optional[threading.Event] = None,
 ) -> List[SentenceClip]:
     """Resolve natural sentence boundaries sequentially for every keyword hit.
 
     Rules:
-    - Walks backward/forward from each hit to natural sentence boundaries using restored
-      punctuation (., ?, !) and speech pauses (>= settings.pause_boundary_sec).
+    - Walks backward/forward from each hit to natural sentence boundaries using native/restored
+      punctuation (., ?, !) when enabled and speech pauses (>= settings.pause_boundary_sec).
     - If no word exists before the keyword in that sentence/speech block, applies
-      settings.fallback_buffer_sec (default 2.0s) before hit.start.
+      settings.fallback_buffer_sec (default 2.0s) before hit.start, clamped so it never
+      invades the preceding unrelated spoken word.
     - If no word exists after the keyword in that sentence/speech block, applies
-      settings.fallback_buffer_sec (default 2.0s) after hit.end.
+      settings.fallback_buffer_sec (default 2.0s) after hit.end, clamped so it never
+      invades the following unrelated spoken word.
     - Deduplicates multiple keyword hits inside the same sentence and merges clips
       that overlap or sit within settings.merge_gap_sec.
     - Optionally snaps clip edges to the quietest 20ms audio trough (±silence_snap_ms).
     """
+    if cancel and cancel.is_set():
+        raise InterruptedError("Scan cancelled.")
     if not words or duration <= 0:
         return []
 
@@ -256,9 +440,11 @@ def build_sentence_clips(
         return []
 
     n = len(words)
-    # Cache punctuated display words only for speech blocks that actually contain hits.
+    use_punct = bool(settings.use_punctuation)
     punct_display: List[str] = [w.display for w in words]
-    if settings.use_punctuation and punctuate_fn is not None:
+
+    # Run punctuation restoration only on speech blocks that lack internal native punctuation.
+    if use_punct and punctuate_fn is not None:
         blocks: List[Tuple[int, int]] = []
         for m in matches:
             lo, hi = _speech_block_bounds(words, m.start_idx, m.end_idx)
@@ -267,18 +453,43 @@ def build_sentence_clips(
             else:
                 blocks.append((lo, hi))
         for lo, hi in blocks:
-            raw_text = " ".join(w.display for w in words[lo:hi])
+            if cancel and cancel.is_set():
+                raise InterruptedError("Scan cancelled.")
+            internal_ends = sum(1 for k in range(lo, max(lo, hi - 1)) if _is_sentence_end(words[k].display))
+            block_len = hi - lo
+            # Skip redundant restoration when ASR/subtitles already provided sentence boundaries.
+            if internal_ends > 0 and (block_len <= 18 or internal_ends >= max(1, block_len // 18)):
+                continue
+            raw_text = " ".join(
+                (w.display.strip(".,!?;:\"'()[]{}") or w.display) for w in words[lo:hi]
+            )
             restored = punctuate_fn(raw_text)
             if restored:
                 aligned = align_punctuation_to_words(words[lo:hi], restored)
                 for idx, tok in enumerate(aligned):
                     punct_display[lo + idx] = tok
 
+    def _expand_right(start_end_idx: int, anchor_end_t: float) -> int:
+        se = start_end_idx
+        while se + 1 < n:
+            if use_punct and _is_sentence_end(punct_display[se]):
+                break
+            next_idx = se + 1
+            gap = words[next_idx].start - words[se].end
+            if gap >= settings.pause_boundary_sec:
+                break
+            if (words[next_idx].end - anchor_end_t) > settings.max_sentence_side_sec:
+                break
+            se = next_idx
+        return se
+
     raw_clips: List[SentenceClip] = []
     idx_m = 0
     total_m = len(matches)
 
     while idx_m < total_m:
+        if cancel and cancel.is_set():
+            raise InterruptedError("Scan cancelled.")
         hit = matches[idx_m]
 
         # ---- Left boundary (natural sentence start) ----
@@ -288,54 +499,33 @@ def build_sentence_clips(
             gap = words[sent_start].start - words[prev_idx].end
             if gap >= settings.pause_boundary_sec:
                 break
-            if _is_sentence_end(punct_display[prev_idx]):
+            if use_punct and _is_sentence_end(punct_display[prev_idx]):
                 break
             if (hit.start - words[prev_idx].start) > settings.max_sentence_side_sec:
                 break
             sent_start = prev_idx
 
-        # Check if there is NO word before this keyword in the sentence/speech block
+        prev_end_limit = words[sent_start - 1].end if sent_start > 0 else 0.0
         no_word_before = sent_start == hit.start_idx and (
             hit.start_idx == 0
             or (words[hit.start_idx].start - words[hit.start_idx - 1].end) >= settings.pause_boundary_sec
         )
         if no_word_before:
-            clip_start = max(0.0, hit.start - settings.fallback_buffer_sec)
+            clip_start = max(0.0, prev_end_limit, hit.start - settings.fallback_buffer_sec)
             left_fallback = True
         else:
-            prev_end_limit = words[sent_start - 1].end if sent_start > 0 else 0.0
             clip_start = max(0.0, prev_end_limit, words[sent_start].start - settings.edge_padding_sec)
             left_fallback = False
 
         # ---- Right boundary (natural sentence end) ----
-        sent_end = hit.end_idx - 1  # inclusive index
-        while sent_end + 1 < n:
-            if _is_sentence_end(punct_display[sent_end]):
-                break
-            next_idx = sent_end + 1
-            gap = words[next_idx].start - words[sent_end].end
-            if gap >= settings.pause_boundary_sec:
-                break
-            if (words[next_idx].end - hit.end) > settings.max_sentence_side_sec:
-                break
-            sent_end = next_idx
+        sent_end = _expand_right(hit.end_idx - 1, hit.end)
 
-        # Check if there is NO word after this keyword in the sentence/speech block
-        no_word_after = sent_end == (hit.end_idx - 1) and (
-            sent_end + 1 >= n
-            or (words[sent_end + 1].start - words[sent_end].end) >= settings.pause_boundary_sec
-        )
-        if no_word_after:
-            clip_end = min(duration, hit.end + settings.fallback_buffer_sec)
-            right_fallback = True
-        else:
-            next_start_limit = words[sent_end + 1].start if (sent_end + 1) < n else duration
-            clip_end = min(duration, next_start_limit, words[sent_end].end + settings.edge_padding_sec)
-            right_fallback = False
-
-        # Absorb any subsequent hits that fall inside this same sentence [sent_start..sent_end]
+        # Absorb subsequent hits inside this sentence; if a multi-word hit straddles sent_end,
+        # extend sent_end so the matched phrase is never cut in half.
         clip_keywords: List[str] = [hit.query]
         clip_matched: List[str] = [hit.matched_text]
+        last_hit_end_idx = hit.end_idx
+        last_hit_end_t = hit.end
         next_m = idx_m + 1
         while next_m < total_m and matches[next_m].start_idx <= sent_end:
             sub = matches[next_m]
@@ -343,29 +533,68 @@ def build_sentence_clips(
                 clip_keywords.append(sub.query)
             if sub.matched_text not in clip_matched:
                 clip_matched.append(sub.matched_text)
+            if sub.end_idx > last_hit_end_idx:
+                last_hit_end_idx = sub.end_idx
+                last_hit_end_t = sub.end
+            if sub.end_idx - 1 > sent_end:
+                sent_end = _expand_right(sub.end_idx - 1, sub.end)
             next_m += 1
         idx_m = next_m
 
-        # Optional audio silence-trough snapping (never snap into the spoken words)
-        if wav_path and settings.silence_snap_ms > 0:
-            left_floor = max(0.0, (words[sent_start - 1].end if sent_start > 0 else 0.0))
+        next_start_limit = words[sent_end + 1].start if (sent_end + 1) < n else duration
+        no_word_after = sent_end == (last_hit_end_idx - 1) and (
+            sent_end + 1 >= n
+            or (words[sent_end + 1].start - words[sent_end].end) >= settings.pause_boundary_sec
+        )
+        if no_word_after:
+            clip_end = min(duration, next_start_limit, last_hit_end_t + settings.fallback_buffer_sec)
+            right_fallback = True
+        else:
+            clip_end = min(duration, next_start_limit, words[sent_end].end + settings.edge_padding_sec)
+            right_fallback = False
+
+        # Optional audio silence-trough snapping (never snap into spoken words)
+        if settings.silence_snap_ms > 0 and (wav_path or video_path):
+            left_floor = max(0.0, prev_end_limit)
             left_ceil = max(left_floor, words[sent_start].start)
-            clip_start = snap_time_to_quietest_frame(
-                wav_path,
-                clip_start,
-                min_sec=left_floor if not left_fallback else 0.0,
-                max_sec=left_ceil,
-                snap_ms=settings.silence_snap_ms,
-            )
             right_floor = min(duration, words[sent_end].end)
-            right_ceil = min(duration, (words[sent_end + 1].start if (sent_end + 1) < n else duration))
-            clip_end = snap_time_to_quietest_frame(
-                wav_path,
-                clip_end,
-                min_sec=right_floor,
-                max_sec=right_ceil if not right_fallback else duration,
-                snap_ms=settings.silence_snap_ms,
-            )
+            right_ceil = min(duration, next_start_limit)
+            if wav_path and wav_path.exists():
+                clip_start = snap_time_to_quietest_frame(
+                    wav_path,
+                    clip_start,
+                    min_sec=left_floor,
+                    max_sec=left_ceil,
+                    snap_ms=settings.silence_snap_ms,
+                )
+                clip_end = snap_time_to_quietest_frame(
+                    wav_path,
+                    clip_end,
+                    min_sec=right_floor,
+                    max_sec=right_ceil,
+                    snap_ms=settings.silence_snap_ms,
+                )
+            elif video_path:
+                clip_start = snap_time_from_media(
+                    video_path,
+                    ffmpeg_exe,
+                    clip_start,
+                    min_sec=left_floor,
+                    max_sec=left_ceil,
+                    snap_ms=settings.silence_snap_ms,
+                    audio_stream_index=audio_stream_index,
+                    cancel=cancel,
+                )
+                clip_end = snap_time_from_media(
+                    video_path,
+                    ffmpeg_exe,
+                    clip_end,
+                    min_sec=right_floor,
+                    max_sec=right_ceil,
+                    snap_ms=settings.silence_snap_ms,
+                    audio_stream_index=audio_stream_index,
+                    cancel=cancel,
+                )
 
         clip_start = max(0.0, min(duration, clip_start))
         clip_end = max(clip_start, min(duration, clip_end))

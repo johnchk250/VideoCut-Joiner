@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import html
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import urllib.request
 import wave
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -63,6 +64,55 @@ for _group in _HOMO.split("|"):
         HOMOPHONES.setdefault(_word, set()).update(_items)
 
 
+TEXT_SUBTITLE_CODECS = {
+    "subrip",
+    "srt",
+    "ass",
+    "ssa",
+    "webvtt",
+    "mov_text",
+    "text",
+    "ttml",
+    "sami",
+    "microdvd",
+    "jacosub",
+    "realtext",
+    "subviewer",
+    "subviewer1",
+    "vplayer",
+}
+
+ENGLISH_LANG_TAGS = {"en", "eng", "english"}
+UNDETERMINED_LANG_TAGS = {"", "und", "unknown", "none"}
+
+_SUB_TS_RE = re.compile(
+    r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})"
+)
+
+
+def _subprocess_kwargs() -> dict:
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = subprocess.SW_HIDE
+    return {
+        "startupinfo": si,
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    }
+
+
+@dataclass(frozen=True)
+class SubtitleSource:
+    spec: str
+    label: str
+    language: str
+    is_english: bool
+    is_embedded: bool
+    stream_index: Optional[int] = None
+    file_path: Optional[str] = None
+
+
 @dataclass(frozen=True)
 class WordItem:
     display: str
@@ -94,6 +144,7 @@ class KeywordPresetSettings:
     merge_gap_sec: float = 0.50
     silence_snap_ms: int = 150
     auto_save_project: bool = True
+    source_mode: str = "auto"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -108,6 +159,9 @@ class KeywordPresetSettings:
             keywords = parse_queries(", ".join(str(x) for x in raw_keywords))
         else:
             keywords = []
+        raw_source = str(payload.get("source_mode") or "auto").strip()
+        if not raw_source:
+            raw_source = "auto"
         return cls(
             keywords=keywords,
             smart_match=bool(payload.get("smart_match", True)),
@@ -119,6 +173,7 @@ class KeywordPresetSettings:
             merge_gap_sec=max(0.0, float(payload.get("merge_gap_sec", 0.50))),
             silence_snap_ms=max(0, int(payload.get("silence_snap_ms", 150))),
             auto_save_project=bool(payload.get("auto_save_project", True)),
+            source_mode=raw_source,
         )
 
     @classmethod
@@ -192,7 +247,7 @@ def phonetic(word: str) -> str:
     if len(dedup) <= 1:
         return dedup
     lead = "A" if dedup[0] in "aeiouy" else dedup[0]
-    return lead + re.sub(r"[aeiouy]", "", dedup[1:])
+    return lead + re.sub(r"[aeiouyh]", "", dedup[1:])
 
 
 def smart_match_word(target: str, candidate: str) -> bool:
@@ -205,16 +260,38 @@ def smart_match_word(target: str, candidate: str) -> bool:
     if len(target) >= 3 and len(candidate) >= 3:
         if any(candidate == target + s or target == candidate + s for s in ("s", "es", "ed", "d", "ing")):
             return True
-        if (target.endswith("y") and candidate == target[:-1] + "ies") or (
-            candidate.endswith("y") and target == candidate[:-1] + "ies"
+        if (target.endswith("y") and candidate in (target[:-1] + "ies", target[:-1] + "ied")) or (
+            candidate.endswith("y") and target in (candidate[:-1] + "ies", candidate[:-1] + "ied")
         ):
             return True
-    if len(target) >= 5 and len(candidate) >= 5:
+        if (target.endswith("e") and len(target) >= 4 and candidate == target[:-1] + "ing") or (
+            candidate.endswith("e") and len(candidate) >= 4 and target == candidate[:-1] + "ing"
+        ):
+            return True
+        if (
+            len(target) >= 3
+            and candidate in (target + target[-1] + "ed", target + target[-1] + "ing")
+        ) or (
+            len(candidate) >= 3
+            and target in (candidate + candidate[-1] + "ed", candidate + candidate[-1] + "ing")
+        ):
+            return True
+    if len(target) >= 4 and len(candidate) >= 4:
         p1, p2 = phonetic(target), phonetic(candidate)
         ratio = difflib.SequenceMatcher(None, target, candidate).ratio()
-        if (p1 and p1 == p2 and ratio >= 0.82) or (len(target) >= 7 and len(candidate) >= 7 and ratio >= 0.88):
+        if p1 and p1 == p2:
+            if (len(target) >= 5 and len(candidate) >= 5 and ratio >= 0.82) or ratio >= 0.85:
+                return True
+        if len(target) >= 7 and len(candidate) >= 7 and ratio >= 0.88:
             return True
     return False
+
+
+def _clean_display_keep_punct(token: str) -> str:
+    """Trim surrounding quotes/brackets while preserving trailing sentence/clause punctuation."""
+    cleaned = token.strip("\"'()[]{}")
+    cleaned = cleaned.lstrip(".,!?;:-–—")
+    return cleaned.strip("\"'()[]{}")
 
 
 def tokens_to_words(
@@ -230,44 +307,74 @@ def tokens_to_words(
         step = dur / len(raw) if (raw and dur > 0) else 0.0
         out: List[WordItem] = []
         for i, rw in enumerate(raw):
-            for sp in (p for p in re.split(r"[\-/—–]+", rw) if p):
-                disp = sp.strip(".,!?;:\"'()[]{}")
+            w_s = s0 + i * step
+            w_e = s0 + (i + 1) * step
+            parts = [p for p in re.split(r"[\-/—–]+", rw) if p]
+            total_chars = sum(len(p) for p in parts) or 1
+            cursor = w_s
+            for part in parts:
+                part_dur = (w_e - w_s) * (len(part) / total_chars)
+                disp = _clean_display_keep_punct(part)
                 if norm := re.sub(r"[^a-z0-9]", "", disp.lower()):
-                    out.append(WordItem(disp, norm, s0 + i * step, s0 + (i + 1) * step))
+                    out.append(WordItem(disp, norm, cursor, max(cursor, cursor + part_dur)))
+                cursor += part_dur
         return out
 
     tf = [float(t) for t in timestamps]
-    off = 0.0 if (max(tf) > dur + 1.0 and min(tf) >= s0 - 1.0) else s0
+    off = 0.0 if (s0 > 1.0 and max(tf) > dur + 0.5 and min(tf) >= s0 - 0.5) else s0
     grouped: List[Tuple[str, float, float]] = []
-    ct, cs, ce = "", None, s0
+    ct = ""
+    cs: Optional[float] = None
+    last_alnum_t = s0
+    last_alnum_piece = ""
 
-    def flush() -> None:
-        nonlocal ct, cs
+    def flush(next_boundary: float) -> None:
+        nonlocal ct, cs, last_alnum_t, last_alnum_piece
         if ct and cs is not None:
-            grouped.append((ct, cs, ce))
-        ct, cs = "", None
+            cap_end = min(next_boundary, s1) if s1 > s0 else next_boundary
+            est_dur = min(0.32, max(0.14, 0.05 * max(1, len(last_alnum_piece))))
+            est_end = last_alnum_t + est_dur
+            we = max(cs, min(cap_end, est_end))
+            grouped.append((ct, cs, we))
+        ct = ""
+        cs = None
+        last_alnum_t = s0
+        last_alnum_piece = ""
 
     for i, (tok, rt) in enumerate(zip(tokens, tf)):
         at = max(s0, min(s1 if s1 > s0 else rt + off, rt + off))
-        nt = max(at, min(s1, tf[i + 1] + off)) if i + 1 < len(tf) else max(at, s1)
         piece = tok.lstrip(" \u2581")
         if not piece or re.fullmatch(r"[\-/—–]+", piece):
-            flush()
+            flush(at)
             continue
+        has_alnum = any(ch.isalnum() for ch in piece)
         if tok.startswith((" ", "\u2581")) or cs is None:
-            flush()
-            ct, cs, ce = piece, at, nt
+            flush(at)
+            ct = piece
+            cs = at
+            last_alnum_t = at
+            last_alnum_piece = piece if has_alnum else ""
         else:
             ct += piece
-            ce = max(ce, nt)
-    flush()
+            if has_alnum:
+                last_alnum_t = at
+                last_alnum_piece = piece
+    flush(s1 if s1 > s0 else (last_alnum_t + 0.20))
 
     words: List[WordItem] = []
     for surf, ws, we in grouped:
-        for sp in (p for p in re.split(r"[\-/—–]+", surf) if p):
-            disp = sp.strip(".,!?;:\"()[]{}")
+        parts = [p for p in re.split(r"[\-/—–]+", surf) if p]
+        if not parts:
+            continue
+        total_chars = sum(len(p) for p in parts) or 1
+        cursor = ws
+        span = max(0.0, we - ws)
+        for part in parts:
+            part_dur = span * (len(part) / total_chars)
+            disp = _clean_display_keep_punct(part)
             if norm := re.sub(r"[^a-z0-9]", "", disp.lower()):
-                words.append(WordItem(disp, norm, ws, we))
+                words.append(WordItem(disp, norm, cursor, max(cursor, cursor + part_dur)))
+            cursor += part_dur
     return words
 
 
@@ -295,10 +402,11 @@ def find_keyword_matches(
             exact = all(win[k].norm == qt[k] for k in range(ql))
             near = (not exact and smart) and all(smart_match_word(qt[k], win[k].norm) for k in range(ql))
             if exact or near:
+                matched_parts = [w.display.strip(".,!?;:\"'()[]{}") or w.display for w in win]
                 matches.append(
                     KeywordMatch(
                         query=raw_q,
-                        matched_text=" ".join(w.display for w in win),
+                        matched_text=" ".join(matched_parts),
                         start_idx=i,
                         end_idx=i + ql,
                         start=win[0].start,
@@ -340,8 +448,8 @@ def _download_file(
     last_err: Optional[Exception] = None
     for url in urls:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 VideoCutJoiner/2.1"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 VideoCutJoiner/2.2"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
                 hdr = resp.headers.get("Content-Length")
                 total = int(hdr) if hdr and hdr.isdigit() else 0
                 done = 0
@@ -447,29 +555,50 @@ def ensure_models_downloaded(
         progress_cb(1.0, "Offline speech models ready")
 
 
-def _speech_cache_path(video_path: Path) -> Path:
+def _speech_cache_path(video_path: Path, audio_stream_index: Optional[int] = None) -> Path:
     st = video_path.stat()
-    key = hashlib.md5(f"{video_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{ASR_ID}|v4".encode()).hexdigest()
+    stream_tag = f"a{audio_stream_index}" if audio_stream_index is not None else "default"
+    key = hashlib.md5(
+        f"{video_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{ASR_ID}|{stream_tag}|v5".encode()
+    ).hexdigest()
     return SPEECH_CACHE_DIR / f"speech_{key}.json"
 
 
-def load_speech_cache(video_path: Path) -> Optional[Tuple[float, List[WordItem]]]:
-    cp = _speech_cache_path(video_path)
+def load_speech_cache(
+    video_path: Path,
+    audio_stream_index: Optional[int] = None,
+) -> Optional[Tuple[float, List[WordItem]]]:
+    cp = _speech_cache_path(video_path, audio_stream_index=audio_stream_index)
     if not cp.exists():
         return None
     try:
         payload = json.loads(cp.read_text(encoding="utf-8"))
         dur = float(payload["d"])
-        words = [WordItem(w[0], w[1], float(w[2]), float(w[3])) for w in payload["w"]]
-        return dur, words
+        raw_words = payload.get("w") or []
+        if dur <= 0 or not raw_words:
+            # Never trust an empty cached transcript (e.g., interrupted/silent failure).
+            return None
+        words: List[WordItem] = []
+        for w in raw_words:
+            ws = float(w[2])
+            we = max(ws, float(w[3]))
+            words.append(WordItem(str(w[0]), str(w[1]), ws, we))
+        return (dur, words) if words else None
     except Exception:
         return None
 
 
-def save_speech_cache(video_path: Path, duration: float, words: Sequence[WordItem]) -> None:
+def save_speech_cache(
+    video_path: Path,
+    duration: float,
+    words: Sequence[WordItem],
+    audio_stream_index: Optional[int] = None,
+) -> None:
+    if duration <= 0 or not words:
+        return
     try:
         SPEECH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cp = _speech_cache_path(video_path)
+        cp = _speech_cache_path(video_path, audio_stream_index=audio_stream_index)
         tmp = cp.with_suffix(".json.tmp")
         tmp.write_text(
             json.dumps(
@@ -485,11 +614,335 @@ def save_speech_cache(video_path: Path, duration: float, words: Sequence[WordIte
         pass
 
 
+def is_audio_non_english(media_info: Any) -> bool:
+    """Return True when media_info explicitly tags audio stream(s) as non-English."""
+    streams = getattr(media_info, "streams", None) or ()
+    audio_streams = [s for s in streams if getattr(s, "codec_type", "") == "audio"]
+    if not audio_streams:
+        return False
+    explicit_langs = [str(getattr(s, "language", "") or "").strip().lower() for s in audio_streams]
+    explicit_langs = [lang for lang in explicit_langs if lang not in UNDETERMINED_LANG_TAGS]
+    if not explicit_langs:
+        return False
+    return not any(lang in ENGLISH_LANG_TAGS for lang in explicit_langs)
+
+
+def preferred_english_audio_stream(media_info: Any) -> Optional[int]:
+    """When multiple audio streams exist and default is non-English, return English audio stream index."""
+    streams = getattr(media_info, "streams", None) or ()
+    audio_streams = [s for s in streams if getattr(s, "codec_type", "") == "audio"]
+    if len(audio_streams) <= 1:
+        return None
+    default_stream = next((s for s in audio_streams if getattr(s, "disposition_default", False)), audio_streams[0])
+    default_lang = str(getattr(default_stream, "language", "") or "").strip().lower()
+    if default_lang in ENGLISH_LANG_TAGS or default_lang in UNDETERMINED_LANG_TAGS:
+        return None
+    for s in audio_streams:
+        lang = str(getattr(s, "language", "") or "").strip().lower()
+        if lang in ENGLISH_LANG_TAGS:
+            return int(getattr(s, "index"))
+    return None
+
+
+def _probe_subtitle_streams(video_path: Path, ffprobe_exe: Optional[str] = None) -> List[dict]:
+    exe = ffprobe_exe or shutil.which("ffprobe")
+    if not exe:
+        return []
+    cmd = [
+        exe,
+        "-v",
+        "error",
+        "-select_streams",
+        "s",
+        "-show_entries",
+        "stream=index,codec_name:stream_tags=language,title",
+        "-of",
+        "json",
+        str(video_path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            **_subprocess_kwargs(),
+        )
+        if proc.returncode != 0:
+            return []
+        payload = json.loads(proc.stdout or "{}")
+        return list(payload.get("streams") or [])
+    except Exception:
+        return []
+
+
+def list_subtitle_sources(
+    video_path: Path,
+    media_info: Any = None,
+    ffprobe_exe: Optional[str] = None,
+) -> List[SubtitleSource]:
+    """List available embedded text subtitle streams and matching sidecar .srt/.vtt files."""
+    sources: List[SubtitleSource] = []
+    sub_num = 0
+    streams = getattr(media_info, "streams", None)
+    if streams is not None:
+        for s in streams:
+            if getattr(s, "codec_type", "") != "subtitle":
+                continue
+            codec = str(getattr(s, "codec_name", "") or "").lower()
+            if codec not in TEXT_SUBTITLE_CODECS:
+                continue
+            sub_num += 1
+            lang = str(getattr(s, "language", "") or "").strip().lower()
+            title = str(getattr(s, "title", "") or "").strip()
+            is_eng = lang in ENGLISH_LANG_TAGS or "english" in title.lower()
+            tag_parts = [p for p in (lang.upper() if lang else "", codec.upper(), title) if p]
+            desc = " • ".join(tag_parts) if tag_parts else f"Track {sub_num}"
+            sources.append(
+                SubtitleSource(
+                    spec=f"sub:{int(getattr(s, 'index'))}",
+                    label=f"Subtitles #{sub_num} ({desc})",
+                    language=lang,
+                    is_english=is_eng,
+                    is_embedded=True,
+                    stream_index=int(getattr(s, "index")),
+                )
+            )
+    elif video_path.is_file():
+        for raw_s in _probe_subtitle_streams(video_path, ffprobe_exe=ffprobe_exe):
+            codec = str(raw_s.get("codec_name") or "").lower()
+            if codec not in TEXT_SUBTITLE_CODECS:
+                continue
+            idx = raw_s.get("index")
+            if idx is None:
+                continue
+            sub_num += 1
+            tags = raw_s.get("tags") or {}
+            lang = str(tags.get("language") or "").strip().lower()
+            title = str(tags.get("title") or "").strip()
+            is_eng = lang in ENGLISH_LANG_TAGS or "english" in title.lower()
+            tag_parts = [p for p in (lang.upper() if lang else "", codec.upper(), title) if p]
+            desc = " • ".join(tag_parts) if tag_parts else f"Track {sub_num}"
+            sources.append(
+                SubtitleSource(
+                    spec=f"sub:{int(idx)}",
+                    label=f"Subtitles #{sub_num} ({desc})",
+                    language=lang,
+                    is_english=is_eng,
+                    is_embedded=True,
+                    stream_index=int(idx),
+                )
+            )
+
+    # Check matching sidecar .srt / .vtt files beside the video
+    try:
+        parent = video_path.parent
+        stem_cf = video_path.stem.casefold()
+        if parent.is_dir():
+            for cand in sorted(parent.iterdir()):
+                if not cand.is_file() or cand.suffix.lower() not in {".srt", ".vtt"}:
+                    continue
+                c_stem = cand.stem.casefold()
+                if c_stem != stem_cf and not c_stem.startswith(stem_cf + "."):
+                    continue
+                suffix_hint = c_stem[len(stem_cf) :].strip(".").lower()
+                is_eng = (not suffix_hint) or any(tok in ENGLISH_LANG_TAGS for tok in re.split(r"[\._\-\s]+", suffix_hint))
+                sources.append(
+                    SubtitleSource(
+                        spec=f"subfile:{cand.resolve()}",
+                        label=f"Sidecar Subtitle ({cand.name})",
+                        language="eng" if is_eng else suffix_hint,
+                        is_english=is_eng,
+                        is_embedded=False,
+                        file_path=str(cand.resolve()),
+                    )
+                )
+    except OSError:
+        pass
+
+    sources.sort(key=lambda item: (not item.is_english, not item.is_embedded, item.label.lower()))
+    return sources
+
+
+def _parse_sub_ts(h: Optional[str], m: str, s: str, ms: str) -> float:
+    ms_val = int(ms.ljust(3, "0")[:3])
+    return (int(h) if h else 0) * 3600.0 + int(m) * 60.0 + int(s) + ms_val / 1000.0
+
+
+def parse_srt_or_vtt_words(raw_text: str) -> Tuple[float, List[WordItem]]:
+    """Parse SRT or WebVTT text into chronologically ordered WordItems."""
+    if not raw_text:
+        return 0.0, []
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
+    blocks = re.split(r"\n\s*\n+", normalized)
+    words: List[WordItem] = []
+    max_end = 0.0
+
+    for block in blocks:
+        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
+        if not lines:
+            continue
+        ts_idx = -1
+        ts_match = None
+        for idx, ln in enumerate(lines):
+            m = _SUB_TS_RE.search(ln)
+            if m:
+                ts_idx = idx
+                ts_match = m
+                break
+        if ts_match is None or ts_idx + 1 >= len(lines):
+            continue
+        c_start = _parse_sub_ts(ts_match.group(1), ts_match.group(2), ts_match.group(3), ts_match.group(4))
+        c_end = _parse_sub_ts(ts_match.group(5), ts_match.group(6), ts_match.group(7), ts_match.group(8))
+        if c_end <= c_start:
+            c_end = c_start + 0.5
+        max_end = max(max_end, c_end)
+
+        text_lines = lines[ts_idx + 1 :]
+        cue_text = " ".join(text_lines)
+        cue_text = re.sub(r"\{\\[^}]*\}", "", cue_text)
+        cue_text = re.sub(r"<[^>]+>", "", cue_text)
+        cue_text = html.unescape(cue_text)
+        cue_text = re.sub(r"\s+", " ", cue_text).strip()
+        if not cue_text:
+            continue
+
+        raw_toks = [t for t in re.split(r"\s+", cue_text) if t]
+        sub_parts: List[Tuple[str, str]] = []
+        for rt in raw_toks:
+            for part in (p for p in re.split(r"[\-/—–]+", rt) if p):
+                disp = _clean_display_keep_punct(part)
+                norm = re.sub(r"[^a-z0-9]", "", disp.lower())
+                if norm:
+                    sub_parts.append((disp, norm))
+        if not sub_parts:
+            continue
+
+        span = max(0.05, c_end - c_start)
+        total_weight = sum(max(1, len(n)) for _, n in sub_parts)
+        cursor = c_start
+        for disp, norm in sub_parts:
+            w_dur = span * (max(1, len(norm)) / total_weight)
+            w_end = min(c_end, max(cursor, cursor + w_dur))
+            words.append(WordItem(disp, norm, cursor, w_end))
+            cursor = w_end
+
+    words.sort(key=lambda w: (w.start, w.end))
+    return max_end, words
+
+
+_SUBTITLE_WORDS_CACHE: Dict[str, Tuple[float, List[WordItem]]] = {}
+_SUBTITLE_CACHE_LOCK = threading.Lock()
+
+
+def _subtitle_cache_key(video_path: Path, source: SubtitleSource) -> Optional[str]:
+    try:
+        target = Path(source.file_path) if source.file_path else video_path
+        st = target.stat()
+        return f"{target.resolve()}|{st.st_size}|{st.st_mtime_ns}|{source.spec}"
+    except OSError:
+        return None
+
+
+def extract_subtitle_words(
+    video_path: Path,
+    source: SubtitleSource,
+    ffmpeg_exe: Optional[str] = None,
+    cancel: Optional[threading.Event] = None,
+    duration_hint: float = 0.0,
+) -> Tuple[float, List[WordItem]]:
+    """Extract WordItems from an embedded subtitle stream or sidecar .srt/.vtt file."""
+    if cancel and cancel.is_set():
+        raise InterruptedError("Scan cancelled.")
+    cache_key = _subtitle_cache_key(video_path, source)
+    if cache_key is not None:
+        with _SUBTITLE_CACHE_LOCK:
+            cached = _SUBTITLE_WORDS_CACHE.get(cache_key)
+        if cached is not None:
+            return max(float(duration_hint or 0.0), cached[0]), list(cached[1])
+    raw_text = ""
+    if source.file_path:
+        fp = Path(source.file_path)
+        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+            try:
+                raw_text = fp.read_text(encoding=enc)
+                break
+            except UnicodeDecodeError:
+                continue
+    elif source.stream_index is not None:
+        exe = ffmpeg_exe or shutil.which("ffmpeg")
+        if not exe:
+            raise RuntimeError("FFmpeg was not found for subtitle extraction.")
+        cmd = [
+            exe,
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-map",
+            f"0:{source.stream_index}",
+            "-f",
+            "srt",
+            "pipe:1",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            **_subprocess_kwargs(),
+        )
+        out_chunks: List[bytes] = []
+        err_chunks: List[bytes] = []
+
+        def _drain(stream, bucket: List[bytes]) -> None:
+            try:
+                data = stream.read()
+                if data:
+                    bucket.append(data)
+            except Exception:
+                pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        t_out.start()
+        t_err.start()
+        while proc.poll() is None:
+            if cancel and cancel.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise InterruptedError("Subtitle extraction cancelled.")
+            time.sleep(0.04)
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        if proc.returncode != 0:
+            err_msg = b"".join(err_chunks).decode("utf-8", errors="ignore").strip()
+            raise RuntimeError(f"Could not extract subtitle track.\n{err_msg}")
+        raw_text = b"".join(out_chunks).decode("utf-8", errors="replace")
+    else:
+        raise RuntimeError("Invalid subtitle source.")
+
+    sub_max_end, words = parse_srt_or_vtt_words(raw_text)
+    duration = max(float(duration_hint or 0.0), sub_max_end)
+    if cache_key is not None and words:
+        with _SUBTITLE_CACHE_LOCK:
+            if len(_SUBTITLE_WORDS_CACHE) >= 8:
+                _SUBTITLE_WORDS_CACHE.pop(next(iter(_SUBTITLE_WORDS_CACHE)))
+            _SUBTITLE_WORDS_CACHE[cache_key] = (duration, list(words))
+    return duration, words
+
+
 def extract_mono_wav(
     video_path: Path,
     wav_path: Path,
     ffmpeg_exe: Optional[str] = None,
     cancel: Optional[threading.Event] = None,
+    audio_stream_index: Optional[int] = None,
 ) -> float:
     exe = ffmpeg_exe or shutil.which("ffmpeg")
     if not exe:
@@ -508,6 +961,10 @@ def extract_mono_wav(
         "error",
         "-i",
         str(video_path),
+    ]
+    if audio_stream_index is not None:
+        cmd.extend(["-map", f"0:{audio_stream_index}"])
+    cmd.extend([
         "-vn",
         "-ac",
         "1",
@@ -516,12 +973,12 @@ def extract_mono_wav(
         "-c:a",
         "pcm_s16le",
         str(wav_path),
-    ]
+    ])
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        **_subprocess_kwargs(),
     )
     while proc.poll() is None:
         if cancel and cancel.is_set():
@@ -550,6 +1007,7 @@ class OfflineSpeechScanner:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._decode_lock = threading.Lock()
         self._recognizer = None
         self._threads = max(2, min(6, os.cpu_count() or 4))
 
@@ -590,18 +1048,21 @@ class OfflineSpeechScanner:
         arr = np.asarray(raw_samples, dtype=np.float32)
         if arr.size < 400:
             return []
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(16000, arr)
-        self._recognizer.decode_stream(stream)
-        res = stream.result
-        txt = str(getattr(res, "text", "") or "").strip()
-        if not txt:
-            return []
-        toks = getattr(res, "tokens", None)
-        ts = getattr(res, "timestamps", None)
+        with self._decode_lock:
+            stream = self._recognizer.create_stream()
+            stream.accept_waveform(16000, arr)
+            self._recognizer.decode_stream(stream)
+            res = stream.result
+            txt = str(getattr(res, "text", "") or "").strip()
+            if not txt:
+                return []
+            toks = getattr(res, "tokens", None)
+            ts = getattr(res, "timestamps", None)
+            toks_list = list(toks) if toks else None
+            ts_list = list(ts) if ts else None
         return tokens_to_words(
-            list(toks) if toks else None,
-            list(ts) if ts else None,
+            toks_list,
+            ts_list,
             start_sample / 16000.0,
             (start_sample + arr.size) / 16000.0,
             txt,
@@ -615,16 +1076,22 @@ class OfflineSpeechScanner:
         cancel: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
         wav_dest: Optional[Path] = None,
+        force_rescan: bool = False,
+        audio_stream_index: Optional[int] = None,
     ) -> Tuple[float, List[WordItem], bool]:
         """Return (duration_sec, word_items, from_cache).
 
         If wav_dest is provided and the cache hits, wav_dest is only created if needed by caller.
         """
-        cached = load_speech_cache(video_path)
-        if cached is not None:
-            if progress_cb:
-                progress_cb(0.75, "Loaded cached word timestamps")
-            return cached[0], cached[1], True
+        if cancel and cancel.is_set():
+            raise InterruptedError("Scan cancelled.")
+
+        if not force_rescan:
+            cached = load_speech_cache(video_path, audio_stream_index=audio_stream_index)
+            if cached is not None:
+                if progress_cb:
+                    progress_cb(0.75, f"Loaded {len(cached[1]):,} cached word timestamps")
+                return cached[0], cached[1], True
 
         self.ensure_loaded(
             include_punctuation=include_punctuation,
@@ -639,14 +1106,20 @@ class OfflineSpeechScanner:
         def _run_with_wav(wav_file: Path) -> Tuple[float, List[WordItem], bool]:
             if progress_cb:
                 progress_cb(0.04, "Extracting 16 kHz audio track...")
-            duration = extract_mono_wav(video_path, wav_file, ffmpeg_exe=ffmpeg_exe, cancel=cancel)
+            duration = extract_mono_wav(
+                video_path,
+                wav_file,
+                ffmpeg_exe=ffmpeg_exe,
+                cancel=cancel,
+                audio_stream_index=audio_stream_index,
+            )
             if progress_cb:
                 progress_cb(0.08, f"Scanning speech (00:00:00 / {fmt_ts(duration)})...")
 
             cfg = sherpa_onnx.VadModelConfig()
             cfg.silero_vad.model = str(VAD_PATH)
             cfg.silero_vad.threshold = 0.35
-            cfg.silero_vad.min_silence_duration = 0.35
+            cfg.silero_vad.min_silence_duration = 0.50
             cfg.silero_vad.min_speech_duration = 0.25
             cfg.silero_vad.max_speech_duration = 20.0
             cfg.silero_vad.window_size = 512
@@ -667,8 +1140,12 @@ class OfflineSpeechScanner:
                     if cancel and cancel.is_set():
                         raise InterruptedError("Scan cancelled.")
                     seg = vad.front
+                    # IMPORTANT: Copy start & samples BEFORE vad.pop(), because
+                    # sherpa_onnx's vad.front returns a view invalidated by pop().
+                    seg_start = int(seg.start)
+                    seg_samples = np.array(seg.samples, dtype=np.float32, copy=True)
                     vad.pop()
-                    words.extend(self._decode_segment(int(seg.start), seg.samples))
+                    words.extend(self._decode_segment(seg_start, seg_samples))
 
             with wave.open(str(wav_file), "rb") as wf:
                 while raw := wf.readframes(160000):  # 10s chunks
@@ -704,7 +1181,7 @@ class OfflineSpeechScanner:
             drain_vad()
 
             words.sort(key=lambda w: (w.start, w.end))
-            save_speech_cache(video_path, duration, words)
+            save_speech_cache(video_path, duration, words, audio_stream_index=audio_stream_index)
             return duration, words, False
 
         if wav_dest is not None:

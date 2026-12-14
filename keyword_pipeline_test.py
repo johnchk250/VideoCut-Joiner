@@ -2,26 +2,38 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
+import subprocess
 import tempfile
+import time
 import wave
 from pathlib import Path
 
-from auto_vcj import build_project_from_clips
+from auto_vcj import KeywordScanResult, build_project_from_clips, run_keyword_video_scan
 from keyword_scanner import (
+    ASR_DIR,
     KeywordPresetSettings,
     WordItem,
     find_keyword_matches,
+    load_speech_cache,
+    models_status,
     parse_queries,
+    parse_srt_or_vtt_words,
+    save_speech_cache,
     smart_match_word,
+    tokens_to_words,
 )
 from premium_state import ProjectState
 from sentence_segmenter import (
+    SentenceClip,
     align_punctuation_to_words,
     build_sentence_clips,
+    merge_range_metadata,
     range_meta_key,
     snap_time_to_quietest_frame,
 )
+from video_engine import FFmpegTools, TimeRange
 
 
 def _make_words(entries: list[tuple[str, float, float]]) -> list[WordItem]:
@@ -55,7 +67,12 @@ def test_smart_matching() -> None:
     assert smart_match_word("valve", "valves")
     assert smart_match_word("right", "write")
     assert smart_match_word("important", "importent")
+    assert smart_match_word("delhi", "deli")
+    assert smart_match_word("move", "moving")
+    assert smart_match_word("stop", "stopped")
     assert not smart_match_word("cat", "dog")
+    assert not smart_match_word("live", "love")
+    assert not smart_match_word("work", "word")
 
     words = _make_words([
         ("Please", 1.0, 1.3),
@@ -191,13 +208,252 @@ def test_vcj_project_and_settings_roundtrip() -> None:
         assert raw["edit_mode"] == "keep"
 
 
+def test_tokens_preserve_pauses_and_punctuation() -> None:
+    tokens = [" Hello", " world", ".", " Next", " sentence", "."]
+    timestamps = [0.50, 0.72, 1.05, 1.80, 2.00, 2.40]
+    words = tokens_to_words(tokens, timestamps, 0.0, 3.0, "Hello world. Next sentence.")
+    assert [w.display for w in words] == ["Hello", "world.", "Next", "sentence."], words
+    assert [w.norm for w in words] == ["hello", "world", "next", "sentence"], words
+    # Inter-sentence pause between "world." and "Next" must NOT be swallowed
+    gap = words[2].start - words[1].end
+    assert gap >= 0.70, f"Expected preserved pause >= 0.70s, got {gap:.3f}s ({words[1]} -> {words[2]})"
+
+
+def test_fallback_buffer_does_not_invade_adjacent_sentence() -> None:
+    words = _make_words([
+        ("previous", 8.0, 8.6),
+        ("sentence.", 8.7, 9.2),
+        ("important", 10.1, 10.7),
+        ("next", 11.6, 12.0),
+    ])
+    cfg = KeywordPresetSettings(
+        keywords=["important"],
+        use_punctuation=True,
+        fallback_buffer_sec=2.0,
+        pause_boundary_sec=0.70,
+        silence_snap_ms=0,
+    )
+    clips = build_sentence_clips(words, duration=20.0, settings=cfg)
+    assert len(clips) == 1
+    assert clips[0].start >= 9.2 - 1e-3, f"Left fallback invaded previous word: {clips[0]}"
+    assert clips[0].end <= 11.6 + 1e-3, f"Right fallback invaded next word: {clips[0]}"
+
+
+def test_subtitles_and_empty_cache_protection() -> None:
+    srt = (
+        "1\n00:00:02,000 --> 00:00:04,500\n<i>Welcome to Delhi University today.</i>\n\n"
+        "2\n00:00:10,000 --> 00:00:12,000\n{\\an8}Nothing matching here.\n\n"
+        "3\n00:00:18,000 --> 00:00:21,000\nThe university campus looks great!\n"
+    )
+    dur, words = parse_srt_or_vtt_words(srt)
+    assert dur >= 21.0 and len(words) >= 10
+    cfg = KeywordPresetSettings(keywords=["delhi", "university"], use_punctuation=True, silence_snap_ms=0)
+    clips = build_sentence_clips(words, duration=30.0, settings=cfg)
+    assert len(clips) == 2, clips
+    assert set(clips[0].keywords) == {"delhi", "university"}
+    assert clips[1].keywords == ("university",)
+
+    # Empty word lists must never poison speech cache
+    with tempfile.TemporaryDirectory() as td:
+        dummy = Path(td) / "dummy.mp4"
+        dummy.write_bytes(b"0" * 128)
+        save_speech_cache(dummy, 60.0, [])
+        assert load_speech_cache(dummy) is None
+
+
+def test_real_speech_first_and_second_keyword_scans() -> None:
+    sample_wav = ASR_DIR / "test_wavs" / "0.wav"
+    if not (models_status(include_punctuation=False)["ready"] and sample_wav.is_file()):
+        print("Skipping real speech ASR test (offline models not downloaded yet)")
+        return
+    tools = FFmpegTools.resolve(Path(__file__).resolve().parent)
+    with tempfile.TemporaryDirectory(prefix="vcj_kw_real_") as td:
+        mp4 = Path(td) / "speech_sample.mp4"
+        subprocess.run(
+            [
+                tools.ffmpeg, "-nostdin", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=320x180:r=15:d=8",
+                "-i", str(sample_wav),
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-shortest", str(mp4),
+            ],
+            check=True,
+        )
+        # 1st scan: "phoebe" (fresh transcription — proves vad.pop() fix!)
+        cfg1 = KeywordPresetSettings(keywords=["phoebe"], source_mode="speech", silence_snap_ms=150)
+        res1 = run_keyword_video_scan(mp4, cfg1, ffmpeg_exe=tools.ffmpeg, save_project=False)
+        assert res1.words_count >= 18, f"Expected >=18 words decoded, got {res1.words_count}"
+        assert res1.from_cache is False
+        assert len(res1.clips) == 1, res1
+        assert "phoebe" in res1.clips[0].sentence_text.lower()
+        assert res1.clips[0].end < 5.4, f"1st sentence should end before 2nd sentence: {res1.clips[0]}"
+
+        # 2nd scan: DIFFERENT keyword "portrait" -> must hit cache and find 2nd sentence cleanly!
+        cfg2 = KeywordPresetSettings(keywords=["portrait"], source_mode="speech", silence_snap_ms=150)
+        res2 = run_keyword_video_scan(mp4, cfg2, ffmpeg_exe=tools.ffmpeg, save_project=False)
+        assert res2.from_cache is True, "2nd scan should hit speech cache"
+        assert res2.words_count == res1.words_count
+        assert len(res2.clips) == 1, res2
+        assert "portrait" in res2.clips[0].sentence_text.lower()
+        assert res2.clips[0].start >= 4.4, f"2nd sentence should start after 1st sentence: {res2.clips[0]}"
+
+        # 3rd scan: non-existent keyword -> 0 clips, still reports full indexed word count
+        cfg3 = KeywordPresetSettings(keywords=["xylophone"], source_mode="speech", silence_snap_ms=0)
+        res3 = run_keyword_video_scan(mp4, cfg3, ffmpeg_exe=tools.ffmpeg, save_project=False)
+        assert res3.from_cache is True
+        assert res3.words_count == res1.words_count
+        assert len(res3.clips) == 0
+
+
+def test_gui_keyword_dialog_second_scan_and_section_selection() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    os.environ["VCJ_TEST_HEADLESS"] = "1"
+    os.environ["VCJ_TEST_FAST"] = "1"
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from premium_app import PremiumMainWindow
+
+    tools = FFmpegTools.resolve(Path(__file__).resolve().parent)
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory(prefix="vcj_kw_gui_") as td:
+        mp4 = Path(td) / "gui_sample.mp4"
+        subprocess.run(
+            [
+                tools.ffmpeg, "-nostdin", "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=480x270:rate=24:duration=20",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=20",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-shortest", str(mp4),
+            ],
+            check=True,
+        )
+        win = PremiumMainWindow(tools)
+        try:
+            win.show()
+            app.processEvents()
+            # Main-window shortcuts must NEVER be ApplicationShortcut (they leak into dialogs!)
+            assert all(sc.context() == Qt.ShortcutContext.WindowShortcut for sc in win._shortcuts)
+
+            win.open_source(str(mp4))
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline and win.media is None:
+                app.processEvents()
+                time.sleep(0.01)
+            assert win.media is not None
+
+            # Open modeless Keyword dialog
+            win.open_keyword_finder()
+            app.processEvents()
+            dlg = win._keyword_dialog
+            assert dlg is not None and dlg.isVisible() and not dlg.isModal()
+
+            # Calling open_keyword_finder again reuses the exact same dialog instance
+            win.open_keyword_finder()
+            assert win._keyword_dialog is dlg
+
+            # Simulate Scan #1 finishing with 2 clips for "alpha"
+            c1 = SentenceClip(1.0, 4.0, ("alpha",), ("alpha",), "First alpha sentence.")
+            c2 = SentenceClip(6.0, 9.0, ("alpha",), ("alpha",), "Second alpha sentence.")
+            res1 = KeywordScanResult(
+                source_path=str(mp4), duration=20.0, words_count=50, raw_matches_count=2,
+                clips=(c1, c2), from_cache=False, source_used="speech",
+                source_label="Offline English Speech AI", keywords_searched=("alpha",),
+            )
+            dlg._set_scanning(True)
+            dlg.on_scan_finished(res1)
+            app.processEvents()
+            assert dlg.results_table.rowCount() == 2
+            assert len(dlg.selected_clips()) == 2
+            assert dlg.apply_btn.isEnabled()
+            assert not dlg.add_timeline_btn.isVisible()
+
+            # Test Select None / Invert / Preview Clip
+            dlg.select_none_btn.click()
+            assert len(dlg.selected_clips()) == 0
+            assert not dlg.apply_btn.isEnabled()
+            dlg.invert_sel_btn.click()
+            assert len(dlg.selected_clips()) == 2
+            # Uncheck second row -> keep only clip #1
+            dlg.results_table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+            assert len(dlg.selected_clips()) == 1
+            dlg._preview_row(0)
+            assert abs(win.in_point - 1.0) < 0.01 and abs(win.out_point - 4.0) < 0.01
+
+            # Apply Scan #1 (keep dialog open for 2nd scan!)
+            dlg.autosave_cb.setChecked(False)
+            dlg.apply_btn.click()
+            app.processEvents()
+            assert len(win.project.edl.ranges) == 1
+            assert win.project.edl.ranges[0] == TimeRange(1.0, 4.0)
+            assert win.range_table.currentRow() == 0
+            assert dlg.isVisible(), "Dialog should stay open for 2nd keyword scan"
+            assert dlg.add_timeline_btn.isVisible(), "Add to Timeline should appear once ranges exist"
+
+            # Scan #2 with a DIFFERENT keyword ("beta") -> previous rows clear, new results appear
+            dlg.keywords_edit.setText("beta")
+            dlg._set_scanning(True)
+            dlg._clear_results()
+            assert dlg.results_table.rowCount() == 0
+            c3 = SentenceClip(12.0, 15.5, ("beta",), ("beta",), "Beta sentence appears here.")
+            res2 = KeywordScanResult(
+                source_path=str(mp4), duration=20.0, words_count=50, raw_matches_count=1,
+                clips=(c3,), from_cache=True, source_used="speech",
+                source_label="Offline English Speech AI", keywords_searched=("beta",),
+            )
+            dlg.on_scan_finished(res2)
+            app.processEvents()
+            assert dlg.results_table.rowCount() == 1
+
+            # Click "Add to Timeline" -> BOTH Scan #1 AND Scan #2 sections are kept with metadata!
+            dlg.add_timeline_btn.click()
+            app.processEvents()
+            assert len(win.project.edl.ranges) == 2
+            assert win.project.edl.ranges == (TimeRange(1.0, 4.0), TimeRange(12.0, 15.5))
+            assert range_meta_key(1.0, 4.0) in win.project.range_meta
+            assert range_meta_key(12.0, 15.5) in win.project.range_meta
+
+            # Timeline boundary trim preserves range_meta tooltip
+            win._timeline_boundary_changed(1, 11.5, 16.0)
+            assert range_meta_key(11.5, 16.0) in win.project.range_meta
+            assert win.project.range_meta[range_meta_key(11.5, 16.0)]["keywords"] == ["beta"]
+
+            # Undo restores previous boundary AND metadata; second Undo restores Scan #1 only
+            win.undo()
+            assert win.project.edl.ranges[1] == TimeRange(12.0, 15.5)
+            assert range_meta_key(12.0, 15.5) in win.project.range_meta
+            win.undo()
+            assert len(win.project.edl.ranges) == 1
+            assert range_meta_key(1.0, 4.0) in win.project.range_meta
+            assert range_meta_key(12.0, 15.5) not in win.project.range_meta
+            win.redo()
+            assert len(win.project.edl.ranges) == 2
+
+            # Cancel immediately unlocks UI for a subsequent scan
+            dlg._set_scanning(True)
+            dlg._cancel_clicked()
+            assert not dlg._scanning and dlg.scan_btn.isEnabled()
+
+            # Closing dialog cleans up reference
+            dlg.close()
+            app.processEvents()
+            assert win._keyword_dialog is None
+        finally:
+            win.close()
+            app.processEvents()
+
+
 def main() -> None:
     test_smart_matching()
     test_sentence_boundaries_and_2s_fallback()
     test_deduplication_and_merge()
     test_silence_trough_snapping()
     test_vcj_project_and_settings_roundtrip()
-    print("All keyword pipeline & .vcj.json integration tests passed!")
+    test_tokens_preserve_pauses_and_punctuation()
+    test_fallback_buffer_does_not_invade_adjacent_sentence()
+    test_subtitles_and_empty_cache_protection()
+    test_real_speech_first_and_second_keyword_scans()
+    test_gui_keyword_dialog_second_scan_and_section_selection()
+    print("All keyword pipeline, real ASR 1st/2nd scan, subtitle & GUI section-selection tests passed!")
 
 
 if __name__ == "__main__":

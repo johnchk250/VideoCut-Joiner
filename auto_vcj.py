@@ -13,16 +13,21 @@ from typing import Callable, List, Optional, Sequence
 from keyword_scanner import (
     KeywordPresetSettings,
     OfflineSpeechScanner,
+    SubtitleSource,
     WordItem,
-    extract_mono_wav,
+    extract_subtitle_words,
     find_keyword_matches,
+    is_audio_non_english,
+    list_subtitle_sources,
     parse_queries,
+    preferred_english_audio_stream,
 )
 from premium_state import EditDecisionList, ExportSettings, ProjectState
 from sentence_segmenter import (
     OfflinePunctuator,
     SentenceClip,
     build_sentence_clips,
+    merge_range_metadata,
     range_meta_key,
 )
 from video_engine import FFmpegTools, TimeRange, format_time, probe_media
@@ -43,6 +48,9 @@ class KeywordScanResult:
     clips: tuple[SentenceClip, ...]
     from_cache: bool
     project_path: Optional[str] = None
+    source_used: str = "speech"
+    source_label: str = "Offline English Speech AI"
+    keywords_searched: tuple[str, ...] = ()
 
 
 def default_keyword_project_path(video_path: str | Path) -> Path:
@@ -66,16 +74,50 @@ def build_project_from_clips(
     out = str(Path(output_path).resolve()) if output_path else str(default_keyword_output_path(video_path))
     ranges = [clip.time_range for clip in clips]
     edl = EditDecisionList(remove_marked=False).with_ranges(ranges, duration)
-    meta = {range_meta_key(clip.start, clip.end): clip.metadata_entry() for clip in clips}
+    meta = merge_range_metadata(edl.ranges, existing_meta=None, new_clips=clips)
     return ProjectState(
         source=vp,
         output=out,
         edl=edl,
         export=ExportSettings(mode=export_mode, hardware_preference="auto", deep_validation=False),
-        position=clips[0].start if clips else 0.0,
+        position=edl.ranges[0].start if edl.ranges else 0.0,
         zoom_seconds=120.0,
         range_meta=meta,
     )
+
+
+def _resolve_scan_source(
+    video_path: Path,
+    source_mode: str,
+    media_info: object = None,
+    ffprobe_exe: Optional[str] = None,
+) -> tuple[str, Optional[SubtitleSource]]:
+    mode = (source_mode or "auto").strip()
+    subs = list_subtitle_sources(video_path, media_info=media_info, ffprobe_exe=ffprobe_exe)
+
+    if mode.startswith(("sub:", "subfile:")):
+        for s in subs:
+            if s.spec == mode:
+                return ("subtitles", s)
+        if subs:
+            return ("subtitles", subs[0])
+        raise RuntimeError("The selected subtitle track is not available for this video.")
+
+    if mode == "subtitles":
+        if not subs:
+            raise RuntimeError("No embedded text subtitles or sidecar .srt/.vtt files were found for this video.")
+        return ("subtitles", subs[0])
+
+    if mode == "auto":
+        has_audio = getattr(media_info, "has_audio", True) if media_info is not None else True
+        if not has_audio and subs:
+            return ("subtitles", subs[0])
+        if media_info is not None and is_audio_non_english(media_info):
+            eng_sub = next((s for s in subs if s.is_english), None)
+            if eng_sub is not None:
+                return ("subtitles", eng_sub)
+
+    return ("speech", None)
 
 
 def run_keyword_video_scan(
@@ -86,8 +128,16 @@ def run_keyword_video_scan(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     scanner: Optional[OfflineSpeechScanner] = None,
     punctuator: Optional[OfflinePunctuator] = None,
+    *,
+    save_project: Optional[bool] = None,
+    force_rescan: bool = False,
+    media_info: object = None,
+    ffprobe_exe: Optional[str] = None,
 ) -> KeywordScanResult:
     """Run full offline keyword scan + natural sentence segmentation + optional silence snapping."""
+    if cancel and cancel.is_set():
+        raise InterruptedError("Keyword scan cancelled.")
+
     vp = Path(video_path).resolve()
     if not vp.is_file():
         raise FileNotFoundError(f"Video file not found: {vp}")
@@ -96,17 +146,51 @@ def run_keyword_video_scan(
 
     sc = scanner or _SHARED_SCANNER
     pu = punctuator or _SHARED_PUNCTUATOR
+    duration_hint = float(getattr(media_info, "duration", 0.0) or 0.0) if media_info is not None else 0.0
+    audio_stream_idx = preferred_english_audio_stream(media_info) if media_info is not None else None
+
+    resolved_kind, sub_source = _resolve_scan_source(
+        vp,
+        settings.source_mode,
+        media_info=media_info,
+        ffprobe_exe=ffprobe_exe,
+    )
 
     with tempfile.TemporaryDirectory(prefix="vcj_kw_scan_") as td:
         wav_path = Path(td) / "audio_16k.wav"
-        duration, words, from_cache = sc.transcribe_words(
-            vp,
-            ffmpeg_exe=ffmpeg_exe,
-            include_punctuation=settings.use_punctuation,
-            cancel=cancel,
-            progress_cb=progress_cb,
-            wav_dest=wav_path,
-        )
+        from_cache = False
+
+        if resolved_kind == "subtitles" and sub_source is not None:
+            if progress_cb:
+                progress_cb(0.20, f"Reading {sub_source.label}...")
+            duration, words = extract_subtitle_words(
+                vp,
+                sub_source,
+                ffmpeg_exe=ffmpeg_exe,
+                cancel=cancel,
+                duration_hint=duration_hint,
+            )
+            source_used = "subtitles"
+            source_label = sub_source.label
+            if progress_cb:
+                progress_cb(0.75, f"Indexed {len(words):,} words from {sub_source.label}")
+        else:
+            duration, words, from_cache = sc.transcribe_words(
+                vp,
+                ffmpeg_exe=ffmpeg_exe,
+                include_punctuation=settings.use_punctuation,
+                cancel=cancel,
+                progress_cb=progress_cb,
+                wav_dest=wav_path,
+                force_rescan=force_rescan,
+                audio_stream_index=audio_stream_idx,
+            )
+            source_used = "speech"
+            source_label = "Offline English Speech AI"
+
+        if duration_hint > 0:
+            duration = duration_hint
+
         if cancel and cancel.is_set():
             raise InterruptedError("Keyword scan cancelled.")
 
@@ -114,30 +198,30 @@ def run_keyword_video_scan(
             progress_cb(0.84, "Matching keywords...")
         matches = find_keyword_matches(words, settings.keywords, smart=settings.smart_match)
 
-        # If word timestamps came from cache and silence snapping is enabled, extract WAV only when hits exist.
-        snap_wav: Optional[Path] = None
-        if matches and settings.silence_snap_ms > 0:
-            if wav_path.exists():
-                snap_wav = wav_path
-            else:
+        punct_fn: Optional[Callable[[str], Optional[str]]] = None
+        if matches and settings.use_punctuation:
+            if progress_cb:
+                progress_cb(0.88, "Preparing sentence boundary analysis...")
+            # Only load punctuation model if needed; reports download progress if not cached yet.
+            def _punct_progress(frac: float, msg: str) -> None:
                 if progress_cb:
-                    progress_cb(0.87, "Extracting audio for clean silence-trough snapping...")
-                try:
-                    extract_mono_wav(vp, wav_path, ffmpeg_exe=ffmpeg_exe, cancel=cancel)
-                    snap_wav = wav_path
-                except InterruptedError:
-                    raise
-                except Exception:
-                    snap_wav = None
+                    progress_cb(0.88 + 0.04 * max(0.0, min(1.0, frac)), msg)
 
-        if matches and settings.use_punctuation and progress_cb:
-            progress_cb(0.92, "Restoring punctuation & resolving sentence boundaries...")
+            def _restore(text: str) -> Optional[str]:
+                return pu.restore(text, cancel=cancel, progress_cb=_punct_progress)
 
-        punct_fn = (
-            (lambda text: pu.restore(text, cancel=cancel, progress_cb=None))
-            if settings.use_punctuation
-            else None
-        )
+            punct_fn = _restore
+
+        if matches and progress_cb:
+            if settings.silence_snap_ms > 0:
+                progress_cb(0.93, "Resolving sentence boundaries & snapping quiet edges...")
+            else:
+                progress_cb(0.93, "Resolving natural sentence boundaries...")
+
+        has_audio = getattr(media_info, "has_audio", True) if media_info is not None else True
+        snap_wav = wav_path if wav_path.exists() else None
+        snap_video = vp if (snap_wav is None and has_audio and settings.silence_snap_ms > 0) else None
+
         clips = build_sentence_clips(
             words=words,
             duration=duration,
@@ -145,10 +229,18 @@ def run_keyword_video_scan(
             matches=matches,
             punctuate_fn=punct_fn,
             wav_path=snap_wav,
+            video_path=snap_video,
+            ffmpeg_exe=ffmpeg_exe,
+            audio_stream_index=audio_stream_idx,
+            cancel=cancel,
         )
 
+        if cancel and cancel.is_set():
+            raise InterruptedError("Keyword scan cancelled.")
+
+        should_save = settings.auto_save_project if save_project is None else bool(save_project)
         saved_project: Optional[str] = None
-        if clips and settings.auto_save_project:
+        if clips and should_save:
             proj_path = default_keyword_project_path(vp)
             project = build_project_from_clips(vp, clips, duration)
             project.save(proj_path)
@@ -165,6 +257,9 @@ def run_keyword_video_scan(
             clips=tuple(clips),
             from_cache=from_cache,
             project_path=saved_project,
+            source_used=source_used,
+            source_label=source_label,
+            keywords_searched=tuple(settings.keywords),
         )
 
 
@@ -248,19 +343,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sys.stdout.flush()
 
         try:
-            res = run_keyword_video_scan(vp, settings, ffmpeg_exe=tools.ffmpeg, progress_cb=_prog)
+            media = probe_media(tools, str(vp))
+            res = run_keyword_video_scan(
+                vp,
+                settings,
+                ffmpeg_exe=tools.ffmpeg,
+                ffprobe_exe=tools.ffprobe,
+                progress_cb=_prog,
+                media_info=media,
+            )
             sys.stdout.write("\n")
             if not res.clips:
-                print("  -> No matching keywords found.\n")
+                print(f"  -> No matching keywords found ({res.words_count} words via {res.source_label}).\n")
                 continue
-            print(f"  -> {len(res.clips)} clip(s) saved to: {res.project_path}")
+            print(f"  -> {len(res.clips)} clip(s) via {res.source_label}, saved to: {res.project_path}")
             for i, clip in enumerate(res.clips, 1):
                 kw_str = ", ".join(clip.keywords)
                 print(f"     {i:2d}. {format_time(clip.start)} -> {format_time(clip.end)}  [{kw_str}]  {clip.sentence_text}")
             if args.export:
                 from video_engine import export_video, scan_keyframes
 
-                media = probe_media(tools, str(vp))
                 keyframes = scan_keyframes(tools, media)
                 out_path = default_keyword_output_path(vp)
                 export_video(

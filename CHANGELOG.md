@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.2 (Keyword Finder & Section Selection Reliability Fix)
+
+- **Critical Speech Scanner Fix**: Fixed `sherpa-onnx` Silero VAD queue lifecycle (`vad.front` was popped before reading `seg.samples`), which previously caused every speech scan to decode 0 words and poison the speech cache with empty transcripts.
+- **Cache Reliability & Fast Re-Scans**: Bumped speech cache to `v5`, prevented empty transcripts from being cached or trusted, added a **Force fresh speech scan** toggle, and replaced full-video WAV re-extraction on cached 2nd scans with fast targeted FFmpeg edge-snapping.
+- **Improved Speech Timing & Punctuation**: Preserved native Parakeet sentence punctuation and accurate inter-word silence pauses in `tokens_to_words`, made `OfflinePunctuator` thread-safe and recoverable, and clamped isolated fallback buffers so clips never cut into adjacent unrelated sentences.
+- **Embedded & Sidecar Subtitle Scanning**: Added instant subtitle-track keyword scanning (embedded SRT/ASS/WebVTT streams and sidecar `.srt`/`.vtt` files) with automatic selection when non-English audio has an English subtitle track.
+- **Modeless Keyword Dialog & Section Selection Overhaul**:
+  - Made the Keyword Finder dialog non-blocking so users can watch and control the video player while reviewing clips, with built-in **Preview Clip** (auto-pauses at clip end) and **Stop** controls.
+  - Added **Select All / Select None / Invert** buttons, live selected clip count & duration summary, **Add to Timeline** vs **Replace Timeline** actions (so scanning a 2nd time with another keyword appends cleanly without wiping prior clips), Enter-to-scan, immediate Cancel unlock, and clean clearing of previous results on new scans.
+  - Prevented GUI scans from prematurely overwriting `.vcj.json` on disk before clicking Apply.
+- **Main Editor & Timeline Fixes**:
+  - Scoped main-window keyboard shortcuts to `WindowShortcut` and guarded Win32 arrow-key polling so keys never leak into the Keyword dialog or text fields.
+  - Fixed `Marked ranges` table selection sync on refresh/undo/redo, preserved keyword/sentence metadata across Undo/Redo/normalization/edge-trimming, locked the `Keywords` button during export, and improved narrow-range visibility & click handling on the timeline.
+
 ## 2.1 (Offline Keyword Finder & Batch Auto-Cut)
 
 - Added an offline English keyword finder with exact and smart matching, optional punctuation restoration, and saved keyword presets.

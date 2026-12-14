@@ -332,12 +332,19 @@ class JobController(QObject):
         self._start(work, done, failed)
         return True
 
-    def start_keyword_scan(self, video_path: str, settings: object) -> int:
+    def start_keyword_scan(
+        self,
+        video_path: str,
+        settings: object,
+        *,
+        force_rescan: bool = False,
+        media_info: object = None,
+    ) -> int:
         token = self._next_token("keywords")
         cancel = self._cancels["keywords"]
 
         def progress(value: float, message: str) -> None:
-            if token == self._tokens.get("keywords"):
+            if token == self._tokens.get("keywords") and not cancel.is_set():
                 self.keywordScanProgress.emit(token, float(value), str(message))
 
         def work():
@@ -347,12 +354,16 @@ class JobController(QObject):
                 video_path=video_path,
                 settings=settings,
                 ffmpeg_exe=self.tools.ffmpeg,
+                ffprobe_exe=self.tools.ffprobe,
                 cancel=cancel,
                 progress_cb=progress,
+                save_project=False,
+                force_rescan=force_rescan,
+                media_info=media_info,
             )
 
         def done(result: object) -> None:
-            if token == self._tokens.get("keywords"):
+            if token == self._tokens.get("keywords") and not cancel.is_set():
                 self.keywordScanFinished.emit(token, result)
 
         def failed(exc: BaseException) -> None:
@@ -366,9 +377,9 @@ class JobController(QObject):
         return token
 
     def cancel_keyword_scan(self) -> None:
-        cancel = self._cancels.get("keywords")
-        if cancel:
-            cancel.set()
+        # Advance the token AND signal cancellation so stale signals from the
+        # interrupted scan are immediately suppressed and a 2nd scan can start at once.
+        self._next_token("keywords")
 
     def cancel_export(self) -> None:
         cancel = self._cancels.get("export")

@@ -246,8 +246,9 @@ class PremiumTimeline(QWidget):
                 painter.setPen(QColor("#071015"))
                 painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
                 painter.drawText(block, Qt.AlignmentFlag.AlignCenter, "REMOVE" if self.remove_marked else "KEEP")
-            for x in (x1, x2):
-                painter.fillRect(QRectF(x - 2, track_rect.top() + 2, 4, max(4, track_rect.height() - 4)), QColor("#f7f9fc"))
+            if block.width() >= 12 or (index == self.selected_index and block.width() >= 8):
+                for x in (x1, x2):
+                    painter.fillRect(QRectF(x - 2, track_rect.top() + 2, 4, max(4, track_rect.height() - 4)), QColor("#f7f9fc"))
 
         if self._selection_start is not None and self._selection_end is not None:
             x1 = self._x_for_time(min(self._selection_start, self._selection_end))
@@ -370,11 +371,13 @@ class PremiumTimeline(QWidget):
                 continue
             x1 = self._x_for_time(item.start)
             x2 = self._x_for_time(item.end)
-            for edge_x, edge_name in ((x1, "start"), (x2, "end")):
-                distance = abs(x - edge_x)
-                if distance <= 9 and (hit is None or distance < hit[0]):
-                    hit = (distance, index, edge_name)
-            if x1 <= x <= x2:
+            can_drag_edge = (x2 - x1) >= 10 or index == self.selected_index
+            if can_drag_edge:
+                for edge_x, edge_name in ((x1, "start"), (x2, "end")):
+                    distance = abs(x - edge_x)
+                    if distance <= 9 and (hit is None or distance < hit[0]):
+                        hit = (distance, index, edge_name)
+            if x1 - 4 <= x <= x2 + 4:
                 range_hit = index
         if hit:
             _, index, edge = hit
