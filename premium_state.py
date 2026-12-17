@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Sequence
 
-from video_engine import MediaInfo, TimeRange, complement_ranges, normalize_ranges
+from video_engine import MediaInfo, TimeRange, complement_ranges, normalize_join_transition, normalize_ranges
 
 
 PROJECT_VERSION = 2
@@ -16,12 +16,14 @@ class ExportSettings:
     mode: str = "Smart Auto"
     hardware_preference: str = "auto"
     deep_validation: bool = False
+    join_transition: str = "clean"
 
     def to_dict(self) -> dict:
         return {
             "mode": self.mode,
             "hardware_preference": self.hardware_preference,
             "deep_validation": self.deep_validation,
+            "join_transition": normalize_join_transition(self.join_transition),
         }
 
     @staticmethod
@@ -31,6 +33,7 @@ class ExportSettings:
             mode=str(payload.get("mode") or "Smart Auto"),
             hardware_preference=str(payload.get("hardware_preference") or "auto"),
             deep_validation=bool(payload.get("deep_validation", False)),
+            join_transition=normalize_join_transition(payload.get("join_transition")),
         )
 
 
@@ -145,6 +148,8 @@ class ExportJobSnapshot:
     keyframes: tuple[float, ...]
     hardware_preference: str = "auto"
     deep_validation: bool = False
+    join_transition: str = "clean"
+    chapter_titles: tuple[str, ...] = ()
 
     @staticmethod
     def create(
@@ -155,6 +160,8 @@ class ExportJobSnapshot:
         keyframes: Sequence[float],
         hardware_preference: str,
         deep_validation: bool = False,
+        join_transition: str = "clean",
+        chapter_titles: Sequence[str] = (),
     ) -> "ExportJobSnapshot":
         # MediaInfo is treated as read-only after probing. Copy primitive fields
         # so the export worker never reads mutable application state.
@@ -167,4 +174,6 @@ class ExportJobSnapshot:
             keyframes=tuple(float(value) for value in keyframes),
             hardware_preference=str(hardware_preference),
             deep_validation=bool(deep_validation),
+            join_transition=normalize_join_transition(join_transition),
+            chapter_titles=tuple(str(t) for t in chapter_titles),
         )

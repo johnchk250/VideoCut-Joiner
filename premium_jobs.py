@@ -70,6 +70,9 @@ class JobController(QObject):
     batchFinished = Signal(int, object)
     batchFailed = Signal(int, str)
     batchStateChanged = Signal(bool)
+    silenceCutProgress = Signal(int, float, str)
+    silenceCutFinished = Signal(int, object)
+    silenceCutFailed = Signal(int, str)
 
     def __init__(self, tools: FFmpegTools, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -200,7 +203,12 @@ class JobController(QObject):
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         key = self._asset_key(media, start, end, width)
         strip = CACHE_DIR / f"thumb-{key}.jpg"
-        waveform_key = hashlib.sha256(media.path.casefold().encode("utf-8")).hexdigest()[:24]
+        try:
+            stat = Path(media.path).stat()
+            wf_raw = f"{media.path.casefold()}|{stat.st_size}|{stat.st_mtime_ns}"
+        except OSError:
+            wf_raw = media.path.casefold()
+        waveform_key = hashlib.sha256(wf_raw.encode("utf-8")).hexdigest()[:24]
         waveform = CACHE_DIR / f"wave-{waveform_key}.png"
 
         def work() -> dict[str, str | bool]:
@@ -320,6 +328,8 @@ class JobController(QObject):
                 cancel_event=cancel,
                 hardware_preference=snapshot.hardware_preference,
                 deep_validation=snapshot.deep_validation,
+                join_transition=snapshot.join_transition,
+                chapter_titles=snapshot.chapter_titles or None,
             )
 
         def done(result: object) -> None:
@@ -399,6 +409,7 @@ class JobController(QObject):
         hardware_preference: str = "auto",
         deep_validation: bool = False,
         force_rescan: bool = False,
+        join_transition: str = "clean",
     ) -> int:
         if self._batch_active or self._export_active:
             return 0
@@ -429,6 +440,7 @@ class JobController(QObject):
                 hardware_preference=hardware_preference,
                 deep_validation=deep_validation,
                 force_rescan=force_rescan,
+                join_transition=join_transition,
                 cancel=cancel,
                 item_progress_cb=item_progress,
                 item_done_cb=item_done,
@@ -456,6 +468,45 @@ class JobController(QObject):
         cancel = self._cancels.get("batch_keywords")
         if cancel:
             cancel.set()
+
+    def start_silence_cut(
+        self,
+        media: MediaInfo,
+        *,
+        min_silence_sec: float = 0.80,
+        pad_sec: float = 0.25,
+    ) -> int:
+        token = self._next_token("silence_cut")
+        cancel = self._cancels["silence_cut"]
+
+        def progress(value: float, message: str) -> None:
+            if token == self._tokens.get("silence_cut") and not cancel.is_set():
+                self.silenceCutProgress.emit(token, float(value), str(message))
+
+        def work():
+            from keyword_scanner import detect_speech_ranges, preferred_english_audio_stream
+
+            audio_idx = preferred_english_audio_stream(media)
+            return detect_speech_ranges(
+                Path(media.path),
+                ffmpeg_exe=self.tools.ffmpeg,
+                min_silence_sec=min_silence_sec,
+                pad_sec=pad_sec,
+                audio_stream_index=audio_idx,
+                cancel=cancel,
+                progress_cb=progress,
+            )
+
+        def done(result: object) -> None:
+            if token == self._tokens.get("silence_cut") and not cancel.is_set():
+                self.silenceCutFinished.emit(token, result)
+
+        def failed(exc: BaseException) -> None:
+            if token == self._tokens.get("silence_cut") and "cancel" not in str(exc).lower():
+                self.silenceCutFailed.emit(token, str(exc))
+
+        self._start(work, done, failed)
+        return token
 
     def cancel_export(self) -> None:
         cancel = self._cancels.get("export")

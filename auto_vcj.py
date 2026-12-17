@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import sys
 import tempfile
 import threading
@@ -16,11 +17,13 @@ from keyword_scanner import (
     OfflineSpeechScanner,
     SubtitleSource,
     WordItem,
+    compute_rms_envelope_from_wav,
     extract_subtitle_words,
     find_keyword_matches,
     get_asr_model_spec,
     is_audio_non_english,
     list_subtitle_sources,
+    load_rms_envelope_cache,
     parse_queries,
     preferred_english_audio_stream,
 )
@@ -54,6 +57,7 @@ class KeywordScanResult:
     source_label: str = "Offline English Speech AI"
     keywords_searched: tuple[str, ...] = ()
     words: tuple[WordItem, ...] = ()
+    rms_envelope: object = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +164,7 @@ def build_project_from_clips(
     duration: float,
     output_path: Optional[str | Path] = None,
     export_mode: str = "Smart Auto",
+    join_transition: str = "clean",
 ) -> ProjectState:
     vp = str(Path(video_path).resolve())
     out = str(Path(output_path).resolve()) if output_path else str(default_keyword_output_path(video_path))
@@ -170,7 +175,12 @@ def build_project_from_clips(
         source=vp,
         output=out,
         edl=edl,
-        export=ExportSettings(mode=export_mode, hardware_preference="auto", deep_validation=False),
+        export=ExportSettings(
+            mode=export_mode,
+            hardware_preference="auto",
+            deep_validation=False,
+            join_transition=join_transition,
+        ),
         position=edl.ranges[0].start if edl.ranges else 0.0,
         zoom_seconds=120.0,
         range_meta=meta,
@@ -316,7 +326,17 @@ def run_keyword_video_scan(
 
         has_audio = getattr(media_info, "has_audio", True) if media_info is not None else True
         snap_wav = wav_path if wav_path.exists() else None
-        snap_video = vp if (snap_wav is None and has_audio and settings.silence_snap_ms > 0) else None
+        rms_env = None
+        if has_audio:
+            rms_env = load_rms_envelope_cache(
+                vp,
+                audio_stream_index=audio_stream_idx,
+                preprocess_audio=settings.preprocess_audio,
+            )
+            if rms_env is None and snap_wav is not None:
+                rms_env = compute_rms_envelope_from_wav(snap_wav)
+        needs_audio_probe = settings.silence_snap_ms > 0 or getattr(settings, "after_effect_hold_sec", 0.0) > 0.0
+        snap_video = vp if (rms_env is None and snap_wav is None and has_audio and needs_audio_probe) else None
 
         clips = build_sentence_clips(
             words=words,
@@ -329,6 +349,7 @@ def run_keyword_video_scan(
             ffmpeg_exe=ffmpeg_exe,
             audio_stream_index=audio_stream_idx,
             cancel=cancel,
+            rms_envelope=rms_env,
         )
 
         if cancel and cancel.is_set():
@@ -357,7 +378,20 @@ def run_keyword_video_scan(
             source_label=source_label,
             keywords_searched=tuple(settings.keywords),
             words=tuple(words),
+            rms_envelope=rms_env,
         )
+
+
+@dataclass(frozen=True)
+class _PreparedBatchExport:
+    idx: int
+    video_path: Path
+    media: object
+    clips: tuple[SentenceClip, ...]
+    duration: float
+    words_count: int
+    proj_path: Path
+    out_video_path: Path
 
 
 def run_batch_keyword_export(
@@ -372,16 +406,22 @@ def run_batch_keyword_export(
     hardware_preference: str = "auto",
     deep_validation: bool = False,
     force_rescan: bool = False,
+    join_transition: Optional[str] = None,
     cancel: Optional[threading.Event] = None,
     scanner: Optional[OfflineSpeechScanner] = None,
     punctuator: Optional[OfflinePunctuator] = None,
     item_progress_cb: Optional[Callable[[int, int, float, str], None]] = None,
     item_done_cb: Optional[Callable[[int, BatchVideoResult], None]] = None,
+    pipeline_prefetch: int = 2,
 ) -> BatchJobSummary:
-    """Process multiple videos sequentially: scan keywords, save .vcj.json, and export trimmed video.
+    """Process multiple videos: scan keywords, save .vcj.json, and export trimmed video.
+
+    When exporting trimmed videos across multiple files (and ``pipeline_prefetch > 0``),
+    speech/keyword scanning runs in a pipelined producer-consumer loop alongside video
+    export so the next video's speech is analyzed while the current video exports.
 
     Videos with zero keyword matches are skipped (no project file or video export created)
-    and recorded with status='no_matches'.
+    and recorded with status='no_matches'. Returned summary results always preserve input order.
     """
     from video_engine import export_video, scan_keyframes
 
@@ -396,35 +436,50 @@ def run_batch_keyword_export(
         raise ValueError("Add at least one supported video file to the batch queue.")
 
     used_stems: set[str] = set()
-    results: List[BatchVideoResult] = []
     total = len(videos)
+    eff_transition = join_transition if join_transition is not None else getattr(settings, "join_transition", "clean")
+    results: List[Optional[BatchVideoResult]] = [None] * total
     was_cancelled = False
 
-    for idx, vp in enumerate(videos):
-        if cancel and cancel.is_set():
-            was_cancelled = True
-            res_item = BatchVideoResult(
-                source_path=str(vp),
-                status="cancelled",
-                message="Cancelled",
-            )
-            results.append(res_item)
-            if item_done_cb:
-                item_done_cb(idx, res_item)
-            continue
+    cond = threading.Condition()
+    cb_lock = threading.Lock()
+    ready_queue: deque[_PreparedBatchExport] = deque()
+    scan_done = False
 
-        def _emit(frac: float, msg: str) -> None:
-            if item_progress_cb:
-                item_progress_cb(idx, total, max(0.0, min(1.0, float(frac))), msg)
+    def _is_cancelled() -> bool:
+        return bool(cancel is not None and cancel.is_set())
 
+    def _is_cancel_exc(exc: BaseException) -> bool:
+        return isinstance(exc, InterruptedError) or _is_cancelled() or ("cancel" in str(exc).lower())
+
+    def _emit_progress(item_idx: int, frac: float, msg: str) -> None:
+        if item_progress_cb:
+            clamped = max(0.0, min(1.0, float(frac)))
+            with cb_lock:
+                item_progress_cb(item_idx, total, clamped, msg)
+
+    def _finish_item(item_idx: int, res_item: BatchVideoResult) -> None:
+        nonlocal was_cancelled
+        with cond:
+            results[item_idx] = res_item
+            if res_item.status == "cancelled":
+                was_cancelled = True
+        if item_done_cb:
+            with cb_lock:
+                item_done_cb(item_idx, res_item)
+
+    def _scan_one_video(idx: int, vp: Path) -> Optional[_PreparedBatchExport]:
+        if _is_cancelled():
+            _finish_item(idx, BatchVideoResult(source_path=str(vp), status="cancelled", message="Cancelled"))
+            return None
         try:
-            _emit(0.02, f"Probing {vp.name}...")
-            media = probe_media(resolved_tools, str(vp))
+            _emit_progress(idx, 0.02, f"Probing {vp.name}...")
+            media = probe_media(resolved_tools, str(vp), cancel_event=cancel)
 
             scan_span = 0.50 if export_trimmed_video else 0.85
 
             def _scan_prog(frac: float, msg: str) -> None:
-                _emit(0.05 + scan_span * max(0.0, min(1.0, frac)), msg)
+                _emit_progress(idx, 0.05 + scan_span * max(0.0, min(1.0, frac)), msg)
 
             scan_res = run_keyword_video_scan(
                 vp,
@@ -450,97 +505,210 @@ def run_batch_keyword_export(
                     message=f"No matches ({scan_res.words_count:,} words via {scan_res.source_label})",
                     words_count=scan_res.words_count,
                 )
-                results.append(res_item)
-                _emit(1.0, f"No matches in {vp.name}")
-                if item_done_cb:
-                    item_done_cb(idx, res_item)
-                continue
+                _emit_progress(idx, 1.0, f"No matches in {vp.name}")
+                _finish_item(idx, res_item)
+                return None
 
             proj_path, out_video_path = resolve_batch_output_paths(
                 vp,
                 output_dir=output_dir,
                 used_stems=used_stems,
             )
-
-            saved_proj_str: Optional[str] = None
-            if save_project:
-                _emit(0.57 if export_trimmed_video else 0.94, f"Saving timestamp project {proj_path.name}...")
-                project = build_project_from_clips(
-                    vp,
-                    scan_res.clips,
-                    scan_res.duration,
-                    output_path=out_video_path,
-                    export_mode=export_mode,
-                )
-                project.save(proj_path)
-                saved_proj_str = str(proj_path)
-
-            saved_video_str: Optional[str] = None
-            done_msg = f"Saved project ({len(scan_res.clips)} clip(s))"
-            done_name = proj_path.name
-
-            if export_trimmed_video:
-                keyframes: Optional[List[float]] = None
-                if export_mode != "Accurate Same-Format":
-                    _emit(0.60, f"Scanning keyframes for {vp.name}...")
-                    keyframes = scan_keyframes(resolved_tools, media, cancel_event=cancel)
-
-                def _export_prog(frac: float, msg: str) -> None:
-                    _emit(0.65 + 0.35 * max(0.0, min(1.0, frac)), msg)
-
-                _emit(0.65, f"Exporting {out_video_path.name}...")
-                export_res = export_video(
-                    resolved_tools,
-                    media,
-                    [c.time_range for c in scan_res.clips],
-                    str(out_video_path),
-                    requested_mode=export_mode,
-                    keyframes=keyframes,
-                    progress=_export_prog,
-                    cancel_event=cancel,
-                    hardware_preference=hardware_preference,
-                    deep_validation=deep_validation,
-                )
-                saved_video_str = str(out_video_path)
-                done_msg = f"Exported via {export_res.used_mode} ({len(scan_res.clips)} clip(s))"
-                done_name = out_video_path.name
-
-            kept_dur = sum(c.duration for c in scan_res.clips)
-            res_item = BatchVideoResult(
-                source_path=str(vp),
-                status="done",
-                clips_count=len(scan_res.clips),
-                kept_duration=round(kept_dur, 3),
-                source_duration=scan_res.duration,
-                project_path=saved_proj_str,
-                output_video_path=saved_video_str,
-                message=done_msg,
+            return _PreparedBatchExport(
+                idx=idx,
+                video_path=vp,
+                media=media,
+                clips=scan_res.clips,
+                duration=scan_res.duration,
                 words_count=scan_res.words_count,
+                proj_path=proj_path,
+                out_video_path=out_video_path,
             )
-            results.append(res_item)
-            _emit(1.0, f"Done: {done_name}")
-            if item_done_cb:
-                item_done_cb(idx, res_item)
         except BaseException as exc:
-            is_cancel = isinstance(exc, InterruptedError) or (cancel is not None and cancel.is_set()) or ("cancel" in str(exc).lower())
-            if is_cancel:
-                was_cancelled = True
-                res_item = BatchVideoResult(
-                    source_path=str(vp),
-                    status="cancelled",
-                    message="Cancelled",
-                )
+            if _is_cancel_exc(exc):
+                res_item = BatchVideoResult(source_path=str(vp), status="cancelled", message="Cancelled")
             else:
                 res_item = BatchVideoResult(
                     source_path=str(vp),
                     status="failed",
                     message=str(exc) or exc.__class__.__name__,
                 )
-            results.append(res_item)
-            if item_done_cb:
-                item_done_cb(idx, res_item)
+            _finish_item(idx, res_item)
+            return None
 
-    return BatchJobSummary(results=tuple(results), cancelled=was_cancelled)
+    def _execute_export_stage(item: _PreparedBatchExport) -> None:
+        idx = item.idx
+        vp = item.video_path
+        if _is_cancelled():
+            _finish_item(idx, BatchVideoResult(source_path=str(vp), status="cancelled", message="Cancelled"))
+            return
+        try:
+            saved_proj_str: Optional[str] = None
+            if save_project:
+                _emit_progress(
+                    idx,
+                    0.57 if export_trimmed_video else 0.94,
+                    f"Saving timestamp project {item.proj_path.name}...",
+                )
+                project = build_project_from_clips(
+                    vp,
+                    item.clips,
+                    item.duration,
+                    output_path=item.out_video_path,
+                    export_mode=export_mode,
+                    join_transition=eff_transition,
+                )
+                project.save(item.proj_path)
+                saved_proj_str = str(item.proj_path)
+
+            saved_video_str: Optional[str] = None
+            done_msg = f"Saved project ({len(item.clips)} clip(s))"
+            done_name = item.proj_path.name
+
+            if export_trimmed_video:
+                keyframes: Optional[List[float]] = None
+                if export_mode != "Accurate Same-Format":
+                    _emit_progress(idx, 0.60, f"Scanning keyframes for {vp.name}...")
+                    keyframes = scan_keyframes(resolved_tools, item.media, cancel_event=cancel)
+
+                def _export_prog(frac: float, msg: str) -> None:
+                    _emit_progress(idx, 0.65 + 0.35 * max(0.0, min(1.0, frac)), msg)
+
+                _emit_progress(idx, 0.65, f"Exporting {item.out_video_path.name}...")
+                chapter_titles = [
+                    f"{', '.join(c.keywords)}: {c.sentence_text[:60]}" if c.keywords else f"Clip {i}"
+                    for i, c in enumerate(item.clips, 1)
+                ]
+                export_res = export_video(
+                    resolved_tools,
+                    item.media,
+                    [c.time_range for c in item.clips],
+                    str(item.out_video_path),
+                    requested_mode=export_mode,
+                    keyframes=keyframes,
+                    progress=_export_prog,
+                    cancel_event=cancel,
+                    hardware_preference=hardware_preference,
+                    deep_validation=deep_validation,
+                    join_transition=eff_transition,
+                    chapter_titles=chapter_titles,
+                )
+                saved_video_str = str(item.out_video_path)
+                done_msg = f"Exported via {export_res.used_mode} ({len(item.clips)} clip(s))"
+                done_name = item.out_video_path.name
+
+            kept_dur = sum(c.duration for c in item.clips)
+            res_item = BatchVideoResult(
+                source_path=str(vp),
+                status="done",
+                clips_count=len(item.clips),
+                kept_duration=round(kept_dur, 3),
+                source_duration=item.duration,
+                project_path=saved_proj_str,
+                output_video_path=saved_video_str,
+                message=done_msg,
+                words_count=item.words_count,
+            )
+            _emit_progress(idx, 1.0, f"Done: {done_name}")
+            _finish_item(idx, res_item)
+        except BaseException as exc:
+            if _is_cancel_exc(exc):
+                res_item = BatchVideoResult(source_path=str(vp), status="cancelled", message="Cancelled")
+            else:
+                res_item = BatchVideoResult(
+                    source_path=str(vp),
+                    status="failed",
+                    message=str(exc) or exc.__class__.__name__,
+                )
+            _finish_item(idx, res_item)
+
+    max_prefetch = max(0, int(pipeline_prefetch))
+    use_pipeline = bool(export_trimmed_video and total > 1 and max_prefetch > 0)
+
+    if not use_pipeline:
+        for idx, vp in enumerate(videos):
+            prepared = _scan_one_video(idx, vp)
+            if prepared is not None:
+                _execute_export_stage(prepared)
+    else:
+        export_busy = False
+        export_exited = False
+        export_error: Optional[BaseException] = None
+
+        def _export_worker() -> None:
+            nonlocal export_busy, export_exited, export_error
+            try:
+                while True:
+                    with cond:
+                        while not ready_queue and not scan_done:
+                            cond.wait(timeout=0.05)
+                        if not ready_queue and scan_done:
+                            return
+                        item = ready_queue.popleft()
+                        export_busy = True
+                        cond.notify_all()
+                    try:
+                        _execute_export_stage(item)
+                    finally:
+                        with cond:
+                            export_busy = False
+                            cond.notify_all()
+            except BaseException as exc:
+                export_error = exc
+            finally:
+                with cond:
+                    export_busy = False
+                    export_exited = True
+                    cond.notify_all()
+
+        export_thread = threading.Thread(target=_export_worker, name="vcj-batch-export", daemon=True)
+        export_thread.start()
+        try:
+            for idx, vp in enumerate(videos):
+                with cond:
+                    while len(ready_queue) >= max_prefetch and not _is_cancelled() and not export_exited:
+                        cond.wait(timeout=0.05)
+
+                prepared = _scan_one_video(idx, vp)
+                if prepared is None:
+                    continue
+
+                if _is_cancelled():
+                    _finish_item(
+                        idx,
+                        BatchVideoResult(source_path=str(vp), status="cancelled", message="Cancelled"),
+                    )
+                    continue
+
+                with cond:
+                    should_announce_queued = export_busy or bool(ready_queue)
+                if should_announce_queued:
+                    _emit_progress(
+                        idx,
+                        0.55,
+                        f"Scan complete ({len(prepared.clips)} clip(s)) — queued for export",
+                    )
+                with cond:
+                    ready_queue.append(prepared)
+                    cond.notify_all()
+        finally:
+            with cond:
+                scan_done = True
+                cond.notify_all()
+            export_thread.join()
+
+        if export_error is not None:
+            raise export_error
+
+    final_results: List[BatchVideoResult] = []
+    for idx, vp in enumerate(videos):
+        res = results[idx]
+        if res is None:
+            was_cancelled = True
+            res = BatchVideoResult(source_path=str(vp), status="cancelled", message="Cancelled")
+        final_results.append(res)
+
+    return BatchJobSummary(results=tuple(final_results), cancelled=was_cancelled)
 
 
 def _iter_videos(target: Path) -> List[Path]:
@@ -563,6 +731,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Comma-separated keywords (defaults to your saved VideoCut Joiner keyword preset)",
     )
     parser.add_argument(
+        "--exclude",
+        default="",
+        help="Comma-separated words or phrases to exclude when they appear in a matched sentence",
+    )
+    parser.add_argument(
         "--exact",
         action="store_true",
         help="Use strict exact word matching instead of Smart Match",
@@ -576,7 +749,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--buffer",
         type=float,
         default=None,
-        help="Fallback buffer in seconds when no words precede/follow a keyword (default: 2.0)",
+        help="Fallback buffer in seconds when no adjacent sentence is available (default: 3.5)",
+    )
+    parser.add_argument(
+        "--context-sentences",
+        type=int,
+        default=None,
+        help="Full sentences to capture before and after each keyword sentence (default: 1; 0 = keyword sentence only)",
+    )
+    parser.add_argument(
+        "--bridge-gap",
+        type=float,
+        default=None,
+        help="Bridge active-speech clips separated by up to this many seconds into one continuous stream (default: 3.5)",
+    )
+    parser.add_argument(
+        "--after-effect",
+        type=float,
+        default=None,
+        help="Max acoustic reaction/after-effect hold in seconds after speech (default: 1.5)",
+    )
+    parser.add_argument(
+        "--min-clip",
+        type=float,
+        default=None,
+        help="Minimum clip floor in seconds to avoid tiny blip cuts (default: 3.2)",
+    )
+    parser.add_argument(
+        "--transition",
+        choices=("clean", "dip_black", "cross_dissolve"),
+        default=None,
+        help="Join transition between clips when exporting: clean (default), dip_black, or cross_dissolve",
     )
     parser.add_argument(
         "--no-snap",
@@ -615,6 +818,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     settings = KeywordPresetSettings.load()
     if args.keywords.strip():
         settings.keywords = parse_queries(args.keywords)
+    if args.exclude.strip():
+        settings.exclude_keywords = parse_queries(args.exclude)
     if not settings.keywords:
         print("Error: No keywords provided and no saved preset found. Pass --keywords \"word1, word2\".", file=sys.stderr)
         return 2
@@ -624,6 +829,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         settings.use_punctuation = False
     if args.buffer is not None:
         settings.fallback_buffer_sec = max(0.0, float(args.buffer))
+    if args.context_sentences is not None:
+        settings.context_sentences = max(0, min(5, int(args.context_sentences)))
+    if args.bridge_gap is not None:
+        settings.merge_gap_sec = max(0.0, float(args.bridge_gap))
+    if args.after_effect is not None:
+        settings.after_effect_hold_sec = max(0.0, min(5.0, float(args.after_effect)))
+    if args.min_clip is not None:
+        settings.min_clip_sec = max(0.0, min(20.0, float(args.min_clip)))
+    if args.transition:
+        settings.join_transition = args.transition
     if args.no_snap:
         settings.silence_snap_ms = 0
     if args.model:
@@ -668,7 +883,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"  -> No matching keywords found ({res.words_count} words via {res.source_label}).\n")
                 continue
             proj_path, out_path = resolve_batch_output_paths(vp, output_dir=custom_out_dir, used_stems=used_stems)
-            build_project_from_clips(vp, res.clips, res.duration, output_path=out_path).save(proj_path)
+            build_project_from_clips(
+                vp, res.clips, res.duration, output_path=out_path, join_transition=settings.join_transition
+            ).save(proj_path)
             print(f"  -> {len(res.clips)} clip(s) via {res.source_label}, saved to: {proj_path}")
             for i, clip in enumerate(res.clips, 1):
                 kw_str = ", ".join(clip.keywords)
@@ -684,6 +901,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     str(out_path),
                     requested_mode="Smart Auto",
                     keyframes=keyframes,
+                    join_transition=settings.join_transition,
                 )
                 print(f"  -> Exported video: {out_path}")
             print()

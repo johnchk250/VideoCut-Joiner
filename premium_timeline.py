@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QToolTip, QWidget
 
 from video_engine import TimeRange, format_time
 
@@ -29,6 +29,7 @@ class PremiumTimeline(QWidget):
         self.visual_position = 0.0
         self._animating_playhead = False
         self.ranges: tuple[TimeRange, ...] = ()
+        self.range_meta: dict = {}
         self.remove_marked = True
         self.selected_index = -1
         self.in_point = 0.0
@@ -65,10 +66,12 @@ class PremiumTimeline(QWidget):
         self.update()
         self.viewChanged.emit(self.view_start, self.view_end)
 
-    def set_ranges(self, ranges, remove_marked: bool, selected_index: int = -1) -> None:
+    def set_ranges(self, ranges, remove_marked: bool, selected_index: int = -1, range_meta: dict | None = None) -> None:
         self.ranges = tuple(ranges)
         self.remove_marked = bool(remove_marked)
         self.selected_index = selected_index
+        if range_meta is not None:
+            self.range_meta = dict(range_meta)
         self.update()
 
     def set_position(self, position: float, ensure_visible: bool = False) -> None:
@@ -351,6 +354,27 @@ class PremiumTimeline(QWidget):
             self._selection_end = self._time_for_x(event.position().x())
             self.update()
             return
+        if self._hover_time is not None:
+            tip = ""
+            t = self._hover_time
+            for idx, item in enumerate(self.ranges):
+                if item.start <= t <= item.end:
+                    key = f"{item.start:.3f}-{item.end:.3f}"
+                    entry = self.range_meta.get(key) if isinstance(self.range_meta, dict) else None
+                    kind = "Remove" if self.remove_marked else "Keep"
+                    tip = f"{kind} #{idx + 1} • {format_time(item.start, with_ms=False)} → {format_time(item.end, with_ms=False)} ({item.duration:.1f}s)"
+                    if isinstance(entry, dict):
+                        kws = ", ".join(str(k) for k in (entry.get("keywords") or ()) if k)
+                        sent = str(entry.get("sentence") or "").strip()
+                        if kws:
+                            tip += f"\nKeywords: {kws}"
+                        if sent:
+                            tip += f"\n{sent[:120]}{'…' if len(sent) > 120 else ''}"
+                    break
+            if tip:
+                QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+            else:
+                QToolTip.hideText()
         self.update()
 
     def mousePressEvent(self, event) -> None:

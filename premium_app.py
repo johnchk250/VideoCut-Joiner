@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Sequence
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSettings, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -55,6 +55,7 @@ from video_engine import (
     build_export_plan,
     format_time,
     parse_timecode,
+    planned_output_duration,
     total_duration,
 )
 
@@ -119,8 +120,86 @@ QSlider::handle:vertical { height: 14px; margin: 0 -5px; border-radius: 7px; bac
 QProgressBar { background: #111a28; border: 1px solid #26364a; border-radius: 6px; text-align: center; min-height: 14px; }
 QProgressBar::chunk { background: #5b8cff; border-radius: 5px; }
 QSplitter::handle { background: #0a1019; width: 7px; }
+QSplitter::handle:vertical { background: #1a2636; height: 6px; border-radius: 3px; }
+QSplitter::handle:vertical:hover { background: #365072; }
+QDialog { background: #080d15; color: #eef3fa; }
+QScrollArea { background: transparent; border: none; }
+QWidget#dialogScrollBody, QWidget#transparentPanel { background: transparent; }
+QFrame#subtleDivider { background: #202d3e; max-height: 1px; border: none; }
+QPushButton#subtleToggle { background: #141f2f; border: 1px solid #283a52; color: #b7cae4; font-size: 9pt; padding: 3px 9px; }
+QPushButton#subtleToggle:hover { background: #1c2c42; border-color: #3d587c; color: #eef3fa; }
+QPushButton#subtleToggle:checked { background: #1d3252; border-color: #4a72ad; color: #eef3fa; }
+QTextBrowser { background: #0b121c; border: 1px solid #26364a; border-radius: 7px; padding: 4px 6px; color: #dce6f4; selection-background-color: #416fdc; }
+QScrollBar:vertical { background: #0b121c; width: 10px; margin: 2px 0; border-radius: 5px; }
+QScrollBar::handle:vertical { background: #26374e; min-height: 24px; border-radius: 5px; }
+QScrollBar::handle:vertical:hover { background: #3a5273; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; height: 0px; }
+QScrollBar:horizontal { background: #0b121c; height: 10px; margin: 0 2px; border-radius: 5px; }
+QScrollBar::handle:horizontal { background: #26374e; min-width: 24px; border-radius: 5px; }
+QScrollBar::handle:horizontal:hover { background: #3a5273; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: none; width: 0px; }
 QStatusBar { background: #0b111b; border-top: 1px solid #202d3e; color: #94a5ba; }
 QToolTip { background: #172132; color: #f5f8fc; border: 1px solid #354761; padding: 5px; }
+
+/* ---- Right Inspector Sidebar (scoped) ---- */
+QFrame#sidebarRangesCard { background: #111926; border: 1px solid #223146; border-radius: 10px; }
+QFrame#sidebarMutedCard { background: #0c131e; border: 1px solid #1a2638; border-radius: 8px; }
+QFrame#sidebarExportCard { background: #101824; border: 1px solid #202e42; border-radius: 10px; }
+QFrame#cutModeBar { background: #0b121d; border: 1px solid #1b283b; border-radius: 7px; }
+QFrame#cutModePill { background: #080d16; border: 1px solid #1a2739; border-radius: 6px; }
+QLabel#sidebarTitle { color: #eef4fc; font-size: 10.5pt; font-weight: 700; }
+QLabel#rangeSummaryBadge { background: #0b121d; border: 1px solid #1d2b40; border-radius: 6px; padding: 2px 7px; color: #8fa4be; font-size: 8pt; font-weight: 600; }
+QLabel#cutModeHint { color: #7a8ea8; font-size: 8.5pt; }
+QLabel#selectionHint { color: #6e839e; font-size: 8pt; }
+QLabel#sidebarSubEyebrow { color: #6c809a; font-size: 7.5pt; font-weight: 700; }
+QLabel#sidebarFieldLabel { color: #8397b0; font-size: 8.5pt; }
+QLabel#streamSummary { color: #7488a2; font-size: 8.5pt; }
+QPushButton#cutModeKeep, QPushButton#cutModeRemove { background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 2px 10px; color: #7e92ac; font-size: 8.5pt; font-weight: 600; }
+QPushButton#cutModeKeep:hover, QPushButton#cutModeRemove:hover { color: #cfdcf0; background: #121d2e; }
+QPushButton#cutModeKeep:checked { background: #163d35; border-color: #276e5e; color: #c8fae9; font-weight: 700; }
+QPushButton#cutModeRemove:checked { background: #421f2c; border-color: #74364a; color: #ffd0d7; font-weight: 700; }
+QPushButton#cutModeKeep:disabled, QPushButton#cutModeRemove:disabled { color: #536378; background: transparent; border-color: transparent; }
+QPushButton#cutModeKeep:checked:disabled { background: #122926; border-color: #1f443d; color: #7da69a; }
+QPushButton#cutModeRemove:checked:disabled { background: #2c1820; border-color: #492531; color: #9c717a; }
+QTableWidget#rangesTable { background: #0a101a; alternate-background-color: #0e1624; border: 1px solid #1d2b3e; border-radius: 7px; gridline-color: transparent; selection-background-color: #203f6c; selection-color: #f4f8ff; outline: 0; }
+QTableWidget#rangesTable::item { padding: 1px 4px; border-bottom: 1px solid #131e2e; }
+QTableWidget#rangesTable::item:hover { background: #142235; }
+QTableWidget#rangesTable::item:selected { background: #203f6c; color: #f6f9ff; border-bottom: 1px solid #2c548c; }
+QTableWidget#rangesTable QHeaderView::section { background: #121c2c; color: #7c91ab; border: 0; border-bottom: 1px solid #1e2d42; padding: 3px 4px; font-size: 8pt; font-weight: 700; }
+QTableWidget#streamsTable { background: #090f18; alternate-background-color: #0c1420; border: 1px solid #192536; border-radius: 6px; gridline-color: transparent; outline: 0; font-size: 8.5pt; color: #9ab0c8; }
+QTableWidget#streamsTable::item { padding: 1px 4px; border-bottom: 1px solid #121c2a; }
+QTableWidget#streamsTable QHeaderView::section { background: #101927; color: #6e829c; border: 0; border-bottom: 1px solid #1b283b; padding: 2px 4px; font-size: 7.5pt; font-weight: 700; }
+QTableWidget#rangesTable QScrollBar:vertical, QTableWidget#streamsTable QScrollBar:vertical { background: #0a101a; width: 7px; margin: 2px 1px; border-radius: 3px; }
+QTableWidget#rangesTable QScrollBar::handle:vertical, QTableWidget#streamsTable QScrollBar::handle:vertical { background: #233349; min-height: 22px; border-radius: 3px; }
+QTableWidget#rangesTable QScrollBar::handle:vertical:hover, QTableWidget#streamsTable QScrollBar::handle:vertical:hover { background: #364e6e; }
+QPushButton#compactAction { background: #131d2c; border: 1px solid #223146; border-radius: 6px; padding: 2px 8px; color: #b7c9df; font-size: 8.5pt; }
+QPushButton#compactAction:hover { background: #1b2a40; border-color: #344b69; color: #edf3fb; }
+QPushButton#compactAction:pressed { background: #22344f; }
+QPushButton#compactAction:disabled { background: #0e1520; border-color: #182231; color: #516176; }
+QPushButton#compactDanger { background: #2e1922; border: 1px solid #572b38; border-radius: 6px; padding: 2px 8px; color: #f4a8b3; font-size: 8.5pt; }
+QPushButton#compactDanger:hover { background: #3f212d; border-color: #75394a; color: #ffd1d8; }
+QPushButton#compactDanger:pressed { background: #4d2837; }
+QPushButton#compactDanger:disabled { background: #0e1520; border-color: #182231; color: #516176; }
+QPushButton#disclosureHeader { background: transparent; border: none; border-radius: 5px; padding: 2px 9px; color: #8fa3bd; font-size: 8.5pt; font-weight: 700; text-align: left; }
+QPushButton#disclosureHeader:hover { color: #d5e2f3; background: #142033; }
+QPushButton#miniToggle { background: #0d1522; border: 1px solid #1e2c40; border-radius: 5px; padding: 1px 8px; color: #7e93ad; font-size: 8pt; font-weight: 600; }
+QPushButton#miniToggle:hover { background: #152236; border-color: #314866; color: #cedcf0; }
+QPushButton#miniToggle:checked { background: #172840; border-color: #375782; color: #d9e7fa; }
+QComboBox#sidebarCombo { background: #0a111c; border: 1px solid #233348; border-radius: 6px; padding: 2px 8px; color: #dce7f5; font-size: 9pt; }
+QComboBox#sidebarCombo:hover { border-color: #344b69; }
+QComboBox#sidebarCombo:focus { border-color: #5b8cff; }
+QComboBox#sidebarCombo:disabled { background: #0c121c; border-color: #182230; color: #5c6c82; }
+QLineEdit#sidebarInput { background: #0a111c; border: 1px solid #233348; border-radius: 6px; padding: 2px 7px; color: #dce7f5; font-size: 9pt; selection-background-color: #416fdc; }
+QLineEdit#sidebarInput:focus { border-color: #5b8cff; }
+QLineEdit#sidebarInput:disabled { background: #0c121c; border-color: #182230; color: #5c6c82; }
+QCheckBox#sidebarCheck { color: #8da2bc; font-size: 8.5pt; spacing: 6px; }
+QCheckBox#sidebarCheck:disabled { color: #536378; }
+QFrame#planBox { background: #0a101a; border: 1px solid #182334; border-radius: 6px; }
+QLabel#planSummary { color: #8499b3; font-size: 8pt; }
+QLabel#planWarning { color: #cda667; font-size: 8pt; }
+QLabel#exportDetailNote { color: #7387a0; font-size: 8pt; }
+QProgressBar#exportProgressBar { background: #0c1421; border: 1px solid #24364e; border-radius: 6px; text-align: center; color: #e8f0fc; font-size: 8.5pt; font-weight: 700; }
+QProgressBar#exportProgressBar::chunk { background: #5b8cff; border-radius: 5px; }
 """
 
 
@@ -256,8 +335,9 @@ class SmoothSeekSlider(QSlider):
 
 
 class ElidedLabel(QLabel):
-    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+    def __init__(self, text: str = "", parent: QWidget | None = None, elide_mode: Qt.TextElideMode = Qt.TextElideMode.ElideMiddle) -> None:
         super().__init__(parent)
+        self._elide_mode = elide_mode
         self.full_text = text
         self.setToolTip(text)
         self._update_elision()
@@ -276,7 +356,17 @@ class ElidedLabel(QLabel):
             super().setText("")
             return
         width = max(0, self.contentsRect().width())
-        super().setText(QFontMetrics(self.font()).elidedText(self.full_text, Qt.TextElideMode.ElideMiddle, width))
+        if width < 24:
+            super().setText(self.full_text)
+            return
+        super().setText(QFontMetrics(self.font()).elidedText(self.full_text, self._elide_mode, width))
+
+
+class AutoElidedLabel(ElidedLabel):
+    """Elided label whose setText() updates the elided source text and tooltip automatically."""
+
+    def setText(self, text: str) -> None:
+        self.setFullText(text)
 
 
 def card(parent: QWidget | None = None) -> QFrame:
@@ -426,6 +516,12 @@ class PremiumMainWindow(QMainWindow):
         self.keywords_button.setToolTip("Auto-find fixed English keywords & cut full sentences (Ctrl+K)")
         self.keywords_button.clicked.connect(self.open_keyword_finder)
         toolbar_layout.addWidget(self.keywords_button)
+
+        self.cut_silence_button = QPushButton("Cut Silence")
+        self.cut_silence_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cut_silence_button.setToolTip("Automatically keep active speech and remove silent dead air (offline Silero VAD)")
+        self.cut_silence_button.clicked.connect(self.run_cut_silence)
+        toolbar_layout.addWidget(self.cut_silence_button)
 
         self.batch_button = QPushButton("Batch")
         self.batch_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -589,7 +685,7 @@ class PremiumMainWindow(QMainWindow):
         self.rate_combo = QComboBox()
         self.rate_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.rate_combo.setToolTip("Playback speed multiplier")
-        for label, value in (("0.5×", 0.5), ("1×", 1.0), ("1.5×", 1.5), ("2×", 2.0)):
+        for label, value in (("0.5×", 0.5), ("1×", 1.0), ("1.5×", 1.5), ("2×", 2.0), ("3×", 3.0)):
             self.rate_combo.addItem(label, value)
         self.rate_combo.setCurrentIndex(1)
         self.rate_combo.currentIndexChanged.connect(self._rate_changed)
@@ -607,7 +703,16 @@ class PremiumMainWindow(QMainWindow):
         self.volume_value_label.setStyleSheet("font-size: 8pt;")
         self.volume_value_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         left_controls_layout.addWidget(self.volume_value_label, 3, 1)
-        left_controls_layout.setRowStretch(4, 1)
+
+        self.preview_edit_checkbox = QCheckBox("Preview edit")
+        self.preview_edit_checkbox.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.preview_edit_checkbox.setToolTip(
+            "Preview Final Edit: skip excluded sections during playback so you hear how your cuts flow (Shift+P)"
+        )
+        self.preview_edit_checkbox.setChecked(False)
+        self.preview_edit_checkbox.toggled.connect(self._preview_edit_toggled)
+        left_controls_layout.addWidget(self.preview_edit_checkbox, 4, 0, 1, 2)
+        left_controls_layout.setRowStretch(5, 1)
         transport_layout.addWidget(left_controls, 0, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         # Center deck: Primary Mark/Play row + symmetric 2x4 multi-second & minute navigation grid
@@ -854,37 +959,64 @@ class PremiumMainWindow(QMainWindow):
         left_layout.addWidget(transport)
 
         right = QWidget()
+        self._right_panel = right
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(5, 0, 0, 0)
-        right_layout.setSpacing(9)
+        right_layout.setSpacing(7)
         right.setMinimumWidth(300)
         self.splitter.addWidget(right)
 
-        mode_card = card()
-        mode_layout = QVBoxLayout(mode_card)
-        mode_layout.setContentsMargins(10, 9, 10, 10)
-        mode_layout.setSpacing(6)
-        mode_header = QHBoxLayout()
-        mode_title = QLabel("Cut mode")
-        mode_title.setObjectName("sectionTitle")
-        mode_header.addWidget(mode_title)
-        mode_header.addStretch(1)
-        self.mode_summary_label = QLabel("Keep marked")
-        self.mode_summary_label.setObjectName("muted")
-        mode_header.addWidget(self.mode_summary_label)
-        mode_layout.addLayout(mode_header)
+        # ---- Primary Hero: Marked Ranges & Inline Cut Mode ----
+        ranges_card = QFrame()
+        ranges_card.setObjectName("sidebarRangesCard")
+        ranges_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        ranges_layout = QVBoxLayout(ranges_card)
+        ranges_layout.setContentsMargins(10, 9, 10, 9)
+        ranges_layout.setSpacing(6)
 
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(4)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(6)
+        ranges_title = QLabel("Marked ranges")
+        ranges_title.setObjectName("sidebarTitle")
+        header.addWidget(ranges_title)
+        header.addStretch(1)
+        self.range_summary = QLabel("0 ranges")
+        self.range_summary.setObjectName("rangeSummaryBadge")
+        header.addWidget(self.range_summary)
+        ranges_layout.addLayout(header)
+
+        # Compact, muted inline Cut Mode strip (belongs directly to the range list)
+        mode_bar = QFrame()
+        mode_bar.setObjectName("cutModeBar")
+        mode_bar.setFixedHeight(32)
+        mode_bar_layout = QHBoxLayout(mode_bar)
+        mode_bar_layout.setContentsMargins(8, 3, 4, 3)
+        mode_bar_layout.setSpacing(6)
+        mode_eyebrow = QLabel("MODE")
+        mode_eyebrow.setObjectName("sidebarSubEyebrow")
+        mode_bar_layout.addWidget(mode_eyebrow)
+        self.mode_summary_label = QLabel("Keep marked")
+        self.mode_summary_label.setObjectName("cutModeHint")
+        mode_bar_layout.addWidget(self.mode_summary_label)
+        mode_bar_layout.addStretch(1)
+
+        mode_pill = QFrame()
+        mode_pill.setObjectName("cutModePill")
+        mode_row = QHBoxLayout(mode_pill)
+        mode_row.setContentsMargins(2, 2, 2, 2)
+        mode_row.setSpacing(2)
         self.remove_button = QPushButton("Remove")
         self.remove_button.setToolTip("Remove the marked sections and join the remaining video")
-        self.remove_button.setObjectName("segment")
+        self.remove_button.setObjectName("cutModeRemove")
         self.remove_button.setCheckable(True)
+        self.remove_button.setFixedSize(68, 22)
         self.remove_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.keep_button = QPushButton("Keep")
         self.keep_button.setToolTip("Keep only the marked sections and join them together")
-        self.keep_button.setObjectName("segment")
+        self.keep_button.setObjectName("cutModeKeep")
         self.keep_button.setCheckable(True)
+        self.keep_button.setFixedSize(60, 22)
         self.keep_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
@@ -894,102 +1026,177 @@ class PremiumMainWindow(QMainWindow):
         self.mode_group.idClicked.connect(self._mode_changed)
         mode_row.addWidget(self.remove_button)
         mode_row.addWidget(self.keep_button)
-        mode_layout.addLayout(mode_row)
-        right_layout.addWidget(mode_card)
+        mode_bar_layout.addWidget(mode_pill)
+        ranges_layout.addWidget(mode_bar)
 
-        ranges_card = card()
-        ranges_layout = QVBoxLayout(ranges_card)
-        ranges_layout.setContentsMargins(10, 9, 10, 10)
-        ranges_layout.setSpacing(6)
-        header = QHBoxLayout()
-        ranges_title = QLabel("Marked ranges")
-        ranges_title.setObjectName("sectionTitle")
-        header.addWidget(ranges_title)
-        header.addStretch(1)
-        self.range_summary = QLabel("0 ranges")
-        self.range_summary.setObjectName("muted")
-        header.addWidget(self.range_summary)
-        ranges_layout.addLayout(header)
         self.range_table = QTableWidget(0, 4)
+        self.range_table.setObjectName("rangesTable")
         self.range_table.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.range_table.setHorizontalHeaderLabels(["#", "Start", "End", "Length"])
-        self.range_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.range_table.setShowGrid(False)
+        self.range_table.setAlternatingRowColors(True)
+        self.range_table.setWordWrap(False)
+        self.range_table.setCornerButtonEnabled(False)
+        self.range_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.range_table.horizontalHeader().setFixedHeight(24)
+        self.range_table.horizontalHeader().setHighlightSections(False)
+        self.range_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self.range_table.setColumnWidth(0, 30)
         for column in (1, 2, 3):
             self.range_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
         self.range_table.verticalHeader().setVisible(False)
+        self.range_table.verticalHeader().setDefaultSectionSize(24)
+        self.range_table.verticalHeader().setMinimumSectionSize(24)
         self.range_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.range_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.range_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.range_table.setMinimumHeight(110)
         self.range_table.itemSelectionChanged.connect(self._range_selection_changed)
         self.range_table.cellDoubleClicked.connect(self._range_double_clicked)
         ranges_layout.addWidget(self.range_table, 1)
+
         action_row = QHBoxLayout()
-        action_row.setSpacing(5)
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(4)
         self.undo_button = QPushButton("Undo")
+        self.undo_button.setObjectName("compactAction")
+        self.undo_button.setFixedHeight(25)
+        self.undo_button.setMinimumWidth(48)
         self.undo_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.undo_button.setToolTip("Undo range edit (Ctrl+Z)")
         self.undo_button.clicked.connect(self.undo)
         self.redo_button = QPushButton("Redo")
+        self.redo_button.setObjectName("compactAction")
+        self.redo_button.setFixedHeight(25)
+        self.redo_button.setMinimumWidth(48)
         self.redo_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.redo_button.setToolTip("Redo range edit (Ctrl+Y)")
         self.redo_button.clicked.connect(self.redo)
+        self.selection_hint_label = QLabel("")
+        self.selection_hint_label.setObjectName("selectionHint")
+        self.selection_hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.delete_button = QPushButton("Delete")
-        self.delete_button.setObjectName("danger")
+        self.delete_button.setObjectName("compactDanger")
+        self.delete_button.setFixedHeight(25)
+        self.delete_button.setMinimumWidth(54)
         self.delete_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.delete_button.setToolTip("Delete selected range(s) (Delete)")
         self.delete_button.clicked.connect(self.delete_selected_ranges)
         self.clear_button = QPushButton("Clear")
+        self.clear_button.setObjectName("compactAction")
+        self.clear_button.setFixedHeight(25)
+        self.clear_button.setMinimumWidth(48)
         self.clear_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.clear_button.setToolTip("Clear all marked ranges")
         self.clear_button.clicked.connect(self.clear_ranges)
         action_row.addWidget(self.undo_button)
         action_row.addWidget(self.redo_button)
+        action_row.addWidget(self.selection_hint_label, 1)
         action_row.addWidget(self.delete_button)
         action_row.addWidget(self.clear_button)
         ranges_layout.addLayout(action_row)
-        right_layout.addWidget(ranges_card, 3)
+        right_layout.addWidget(ranges_card, 1)
 
-        stream_card = card()
+        # ---- Secondary Muted Disclosure: Streams (collapsed by default) ----
+        stream_card = QFrame()
+        self._stream_card = stream_card
+        stream_card.setObjectName("sidebarMutedCard")
+        stream_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         stream_layout = QVBoxLayout(stream_card)
-        stream_layout.setContentsMargins(10, 9, 10, 10)
+        stream_layout.setContentsMargins(6, 4, 8, 4)
         stream_layout.setSpacing(5)
         stream_header = QHBoxLayout()
-        stream_title = QLabel("Streams")
-        stream_title.setObjectName("sectionTitle")
-        stream_header.addWidget(stream_title)
-        stream_header.addStretch(1)
-        self.stream_note = QLabel("No source")
-        self.stream_note.setObjectName("muted")
-        stream_header.addWidget(self.stream_note)
+        stream_header.setContentsMargins(0, 0, 0, 0)
+        stream_header.setSpacing(6)
+        self.streams_toggle_button = QPushButton("► Streams")
+        self.streams_toggle_button.setObjectName("disclosureHeader")
+        self.streams_toggle_button.setCheckable(True)
+        self.streams_toggle_button.setChecked(False)
+        self.streams_toggle_button.setFixedHeight(22)
+        self.streams_toggle_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.streams_toggle_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.streams_toggle_button.setToolTip("Show or hide source video/audio/subtitle stream details")
+        self.streams_toggle_button.toggled.connect(self._toggle_streams_drawer)
+        stream_header.addWidget(self.streams_toggle_button)
+        self.stream_note = AutoElidedLabel("No source", elide_mode=Qt.TextElideMode.ElideRight)
+        self.stream_note.setObjectName("streamSummary")
+        self.stream_note.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.stream_note.setMinimumWidth(0)
+        self.stream_note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        stream_header.addWidget(self.stream_note, 1)
         stream_layout.addLayout(stream_header)
+
         self.stream_table = QTableWidget(0, 4)
+        self.stream_table.setObjectName("streamsTable")
         self.stream_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.stream_table.setHorizontalHeaderLabels(["Type", "Codec", "Language", "Export"])
+        self.stream_table.setHorizontalHeaderLabels(["Type", "Codec", "Lang", "Export"])
+        self.stream_table.setShowGrid(False)
+        self.stream_table.setAlternatingRowColors(True)
+        self.stream_table.setWordWrap(False)
+        self.stream_table.setCornerButtonEnabled(False)
+        self.stream_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.stream_table.horizontalHeader().setFixedHeight(22)
+        self.stream_table.horizontalHeader().setHighlightSections(False)
         self.stream_table.verticalHeader().setVisible(False)
-        self.stream_table.verticalHeader().setDefaultSectionSize(24)
-        self.stream_table.verticalHeader().setMinimumSectionSize(24)
+        self.stream_table.verticalHeader().setDefaultSectionSize(22)
+        self.stream_table.verticalHeader().setMinimumSectionSize(22)
         self.stream_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.stream_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.stream_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        self.stream_table.setMaximumHeight(138)
+        self.stream_table.setFixedHeight(68)
+        self.stream_table.hide()
         stream_layout.addWidget(self.stream_table)
-        right_layout.addWidget(stream_card)
+        right_layout.addWidget(stream_card, 0)
 
-        export_card = card()
+        # ---- Structured, Unclippable Export Panel ----
+        export_card = QFrame()
+        self._export_card = export_card
+        export_card.setObjectName("sidebarExportCard")
+        export_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         export_layout = QVBoxLayout(export_card)
-        export_layout.setContentsMargins(10, 9, 10, 10)
+        export_layout.setContentsMargins(10, 8, 10, 9)
         export_layout.setSpacing(6)
+
+        export_header = QHBoxLayout()
+        export_header.setContentsMargins(0, 0, 0, 0)
+        export_header.setSpacing(6)
         export_title = QLabel("Export")
-        export_title.setObjectName("sectionTitle")
-        export_layout.addWidget(export_title)
-        form = QGridLayout()
-        form.setHorizontalSpacing(6)
-        form.setVerticalSpacing(6)
-        form.addWidget(QLabel("Mode"), 0, 0)
+        export_title.setObjectName("sidebarTitle")
+        export_header.addWidget(export_title)
+        export_header.addStretch(1)
+        self.export_options_toggle = QPushButton("Options ►")
+        self.export_options_toggle.setObjectName("miniToggle")
+        self.export_options_toggle.setCheckable(True)
+        self.export_options_toggle.setChecked(False)
+        self.export_options_toggle.setFixedHeight(21)
+        self.export_options_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.export_options_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.export_options_toggle.setToolTip("Show or hide advanced validation and detailed export plan info")
+        self.export_options_toggle.toggled.connect(self._toggle_export_options)
+        export_header.addWidget(self.export_options_toggle)
+        export_layout.addLayout(export_header)
+
+        # Compact 2-column row: Mode + Encoder
+        pair_grid = QGridLayout()
+        pair_grid.setContentsMargins(0, 0, 0, 0)
+        pair_grid.setHorizontalSpacing(6)
+        pair_grid.setVerticalSpacing(2)
+        pair_grid.setColumnStretch(0, 1)
+        pair_grid.setColumnStretch(1, 1)
+
+        mode_lbl = QLabel("MODE")
+        mode_lbl.setObjectName("sidebarSubEyebrow")
+        pair_grid.addWidget(mode_lbl, 0, 0)
+        enc_lbl = QLabel("ENCODER")
+        enc_lbl.setObjectName("sidebarSubEyebrow")
+        pair_grid.addWidget(enc_lbl, 0, 1)
+
         self.export_mode_combo = QComboBox()
+        self.export_mode_combo.setObjectName("sidebarCombo")
+        self.export_mode_combo.setFixedHeight(27)
         self.export_mode_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.export_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.export_mode_combo.setMinimumContentsLength(16)
+        self.export_mode_combo.setMinimumContentsLength(10)
         self.export_mode_combo.addItem("Smart", "Smart Auto")
         self.export_mode_combo.addItem("Copy · keyframes", "Fast Copy (keyframes)")
         self.export_mode_combo.addItem("Accurate", "Accurate Same-Format")
@@ -998,59 +1205,143 @@ class PremiumMainWindow(QMainWindow):
             "Accurate renders frame precisely."
         )
         self.export_mode_combo.currentIndexChanged.connect(self._export_settings_changed)
-        form.addWidget(self.export_mode_combo, 0, 1, 1, 2)
-        form.addWidget(QLabel("Encoder"), 1, 0)
+        pair_grid.addWidget(self.export_mode_combo, 1, 0)
+
         self.encoder_combo = QComboBox()
+        self.encoder_combo.setObjectName("sidebarCombo")
+        self.encoder_combo.setFixedHeight(27)
         self.encoder_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.encoder_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.encoder_combo.setMinimumContentsLength(16)
+        self.encoder_combo.setMinimumContentsLength(10)
         self.encoder_combo.addItem("Auto GPU", "auto")
         self.encoder_combo.addItem("Software", "software")
         self.encoder_combo.addItem("GPU preferred", "hardware")
         self.encoder_combo.setToolTip("Choose automatic, software, or GPU-preferred encoding.")
         self.encoder_combo.currentIndexChanged.connect(self._export_settings_changed)
-        form.addWidget(self.encoder_combo, 1, 1, 1, 2)
-        form.addWidget(QLabel("Output"), 2, 0)
+        pair_grid.addWidget(self.encoder_combo, 1, 1)
+        export_layout.addLayout(pair_grid)
+
+        # Compact inline rows: Transition + Output
+        form = QGridLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(6)
+        form.setVerticalSpacing(5)
+        form.setColumnMinimumWidth(0, 56)
+        form.setColumnStretch(1, 1)
+
+        trans_lbl = QLabel("Transition")
+        trans_lbl.setObjectName("sidebarFieldLabel")
+        form.addWidget(trans_lbl, 0, 0)
+        self.transition_combo = QComboBox()
+        self.transition_combo.setObjectName("sidebarCombo")
+        self.transition_combo.setFixedHeight(27)
+        self.transition_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.transition_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.transition_combo.setMinimumContentsLength(14)
+        self.transition_combo.addItem("Clean cut (audio fade)", "clean")
+        self.transition_combo.addItem("Soft dip to black", "dip_black")
+        self.transition_combo.addItem("Cross-dissolve", "cross_dissolve")
+        self.transition_combo.setToolTip(
+            "Join transition between cut clips: Clean cut adds a subtle 60 ms audio fade (smallest/fastest); "
+            "Soft dip to black adds a brief 0.28 s fade out/in; Cross-dissolve blends adjacent clips smoothly."
+        )
+        self.transition_combo.currentIndexChanged.connect(self._export_settings_changed)
+        form.addWidget(self.transition_combo, 0, 1, 1, 2)
+
+        output_lbl = QLabel("Output")
+        output_lbl.setObjectName("sidebarFieldLabel")
+        form.addWidget(output_lbl, 1, 0)
         self.output_edit = QLineEdit()
+        self.output_edit.setObjectName("sidebarInput")
+        self.output_edit.setFixedHeight(27)
         self.output_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.output_edit.setPlaceholderText("Output video path…")
         self.output_edit.setToolTip("Destination file path for the exported video")
         self.output_edit.textChanged.connect(self._output_changed)
         self.output_edit.returnPressed.connect(lambda: self.video_surface.setFocus())
-        form.addWidget(self.output_edit, 2, 1)
+        form.addWidget(self.output_edit, 1, 1)
         self.output_browse_button = QPushButton("Browse")
+        self.output_browse_button.setObjectName("compactAction")
+        self.output_browse_button.setFixedSize(62, 27)
         self.output_browse_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.output_browse_button.setToolTip("Choose output filename and folder")
         self.output_browse_button.clicked.connect(self.choose_output)
-        form.addWidget(self.output_browse_button, 2, 2)
+        form.addWidget(self.output_browse_button, 1, 2)
         export_layout.addLayout(form)
+
+        # Collapsible muted advanced options (Full decode validation + full plan/GPU details)
+        self.export_options_panel = QWidget()
+        self.export_options_panel.setObjectName("transparentPanel")
+        self.export_options_panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        opt_layout = QVBoxLayout(self.export_options_panel)
+        opt_layout.setContentsMargins(0, 2, 0, 2)
+        opt_layout.setSpacing(4)
         self.deep_validation = QCheckBox("Full decode validation")
+        self.deep_validation.setObjectName("sidebarCheck")
         self.deep_validation.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.deep_validation.setToolTip("Decode the complete fast-copy output to validate it after export")
         self.deep_validation.toggled.connect(self._export_settings_changed)
-        export_layout.addWidget(self.deep_validation)
-        self.plan_label = QLabel("Open a video to begin.")
-        self.plan_label.setWordWrap(True)
-        self.plan_label.setObjectName("muted")
-        export_layout.addWidget(self.plan_label)
+        opt_layout.addWidget(self.deep_validation)
+        self.export_detail_label = QLabel("")
+        self.export_detail_label.setObjectName("exportDetailNote")
+        self.export_detail_label.setWordWrap(True)
+        self.export_detail_label.hide()
+        opt_layout.addWidget(self.export_detail_label)
+        self.export_options_panel.hide()
+        export_layout.addWidget(self.export_options_panel)
+
+        # Compact muted plan summary box (1 crisp line + optional 1 elided amber warning line)
+        plan_box = QFrame()
+        self._plan_box = plan_box
+        plan_box.setObjectName("planBox")
+        plan_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        plan_box_layout = QVBoxLayout(plan_box)
+        plan_box_layout.setContentsMargins(8, 5, 8, 5)
+        plan_box_layout.setSpacing(2)
+        self.plan_label = AutoElidedLabel("Open a video to begin.", elide_mode=Qt.TextElideMode.ElideRight)
+        self.plan_label.setObjectName("planSummary")
+        self.plan_label.setMinimumWidth(0)
+        self.plan_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.plan_label.setFixedHeight(16)
+        plan_box_layout.addWidget(self.plan_label)
+        self.plan_warning_label = AutoElidedLabel("", elide_mode=Qt.TextElideMode.ElideRight)
+        self.plan_warning_label.setObjectName("planWarning")
+        self.plan_warning_label.setMinimumWidth(0)
+        self.plan_warning_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.plan_warning_label.setFixedHeight(16)
+        self.plan_warning_label.hide()
+        plan_box_layout.addWidget(self.plan_warning_label)
+        export_layout.addWidget(plan_box)
+
+        # Primary Export CTA / Active Export Progress slot (same footprint — zero reflow jump)
         self.export_button = QPushButton("Export Video")
         self.export_button.setObjectName("primary")
-        self.export_button.setMinimumHeight(42)
+        self.export_button.setFixedHeight(36)
         self.export_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.export_button.setToolTip("Export the edited video with the current cut list")
         self.export_button.clicked.connect(self.start_export)
         export_layout.addWidget(self.export_button)
+
+        export_active_row = QHBoxLayout()
+        export_active_row.setContentsMargins(0, 0, 0, 0)
+        export_active_row.setSpacing(6)
         self.export_progress = QProgressBar()
+        self.export_progress.setObjectName("exportProgressBar")
         self.export_progress.setRange(0, 1000)
         self.export_progress.setValue(0)
+        self.export_progress.setFixedHeight(34)
         self.export_progress.hide()
-        export_layout.addWidget(self.export_progress)
-        self.cancel_export_button = QPushButton("Cancel export")
-        self.cancel_export_button.setObjectName("danger")
+        export_active_row.addWidget(self.export_progress, 1)
+        self.cancel_export_button = QPushButton("Cancel")
+        self.cancel_export_button.setObjectName("compactDanger")
+        self.cancel_export_button.setFixedSize(70, 34)
+        self.cancel_export_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cancel_export_button.setToolTip("Cancel the running export")
         self.cancel_export_button.clicked.connect(self.jobs.cancel_export)
         self.cancel_export_button.hide()
-        export_layout.addWidget(self.cancel_export_button)
-        right_layout.addWidget(export_card)
+        export_active_row.addWidget(self.cancel_export_button)
+        export_layout.addLayout(export_active_row)
+        right_layout.addWidget(export_card, 0)
 
         self.splitter.setChildrenCollapsible(False)
         self.splitter.setStretchFactor(0, 1)
@@ -1067,7 +1358,7 @@ class PremiumMainWindow(QMainWindow):
 
         self.edit_lock_widgets = [
             self.open_button, self.load_project_button, self.save_project_button,
-            self.keywords_button,
+            self.keywords_button, self.cut_silence_button,
             self.seeker_back_button, self.seek_slider, self.seeker_forward_button,
             self.position_edit, self.in_edit, self.out_edit,
             self.set_in_button, self.set_out_button, self.frame_back_button,
@@ -1078,7 +1369,7 @@ class PremiumMainWindow(QMainWindow):
             self.jump_minute_back_button, self.jump_minute_forward_button,
             self.add_range_button, self.remove_button, self.keep_button, self.range_table,
             self.undo_button, self.redo_button, self.delete_button, self.clear_button,
-            self.analyze_button, self.export_mode_combo, self.encoder_combo,
+            self.analyze_button, self.export_mode_combo, self.encoder_combo, self.transition_combo,
             self.output_edit, self.output_browse_button, self.export_button,
         ]
         self._set_editor_enabled(False)
@@ -1104,6 +1395,11 @@ class PremiumMainWindow(QMainWindow):
         self.jobs.batchFinished.connect(self._batch_finished)
         self.jobs.batchFailed.connect(self._batch_failed)
         self.jobs.batchStateChanged.connect(self._batch_state_changed)
+        self.jobs.silenceCutProgress.connect(self._silence_cut_progress)
+        self.jobs.silenceCutFinished.connect(self._silence_cut_finished)
+        self.jobs.silenceCutFailed.connect(self._silence_cut_failed)
+        self._silence_cut_token = 0
+        self._last_preview_skip_wallclock = 0.0
 
     def _bind_shortcuts(self) -> None:
         self._shortcuts = []
@@ -1122,6 +1418,13 @@ class PremiumMainWindow(QMainWindow):
             self._shortcuts.append(shortcut)
 
         bind("Space", self.toggle_playback, ignore_in_text=True)
+        bind("K", self.toggle_playback, ignore_in_text=True)
+        bind("J", self._shuttle_back, ignore_in_text=True)
+        bind("L", self._shuttle_forward, ignore_in_text=True)
+        bind("S", self.split_range_at_playhead, ignore_in_text=True)
+        bind("[", lambda: self.jump_range_boundary(-1), ignore_in_text=True)
+        bind("]", lambda: self.jump_range_boundary(1), ignore_in_text=True)
+        bind("Shift+P", lambda: self.preview_edit_checkbox.toggle(), ignore_in_text=True)
         bind("I", self.set_in, ignore_in_text=True)
         bind("O", self.set_out, ignore_in_text=True)
         bind("A", self.add_range, ignore_in_text=True)
@@ -1373,7 +1676,9 @@ class PremiumMainWindow(QMainWindow):
         self.mode_summary_label.setText("Remove marked" if self.project.edl.remove_marked else "Keep marked")
         self._set_combo_data(self.export_mode_combo, self.project.export.mode)
         self._set_combo_data(self.encoder_combo, self.project.export.hardware_preference)
+        self._set_combo_data(self.transition_combo, self.project.export.join_transition)
         self.deep_validation.setChecked(self.project.export.deep_validation)
+        self._sync_export_options_toggle_label()
 
         vfr = "VFR" if media.is_vfr else f"{media.fps:.3f} fps"
         audio = media.audio_codec.upper() if media.has_audio else "silent"
@@ -1577,16 +1882,151 @@ class PremiumMainWindow(QMainWindow):
                 self.player.stop()
                 self.player.play()
                 target = 0.0 if self.current_position >= self.media.duration - 0.02 else self.current_position
+                skip_to = self._preview_edit_skip_target(target)
+                if skip_to is not None:
+                    if skip_to < 0:
+                        keep = self.project.edl.retained_ranges(self.media.duration)
+                        target = keep[0].start if keep else 0.0
+                    else:
+                        target = skip_to
                 QTimer.singleShot(50, lambda: self._resume_after_restart(target))
             else:
                 if self.current_position >= self.media.duration - 0.02:
                     self.seek_to(0.0, smooth=False)
+                skip_to = self._preview_edit_skip_target(self.current_position)
+                if skip_to is not None:
+                    if skip_to < 0:
+                        keep = self.project.edl.retained_ranges(self.media.duration)
+                        if keep:
+                            self.seek_to(keep[0].start, smooth=False)
+                    else:
+                        self.seek_to(skip_to, smooth=False)
                 self.player.play()
                 self.player.disable_child_hwnd_input()
                 QTimer.singleShot(35, lambda: self.player and self.player.seek(self.current_position))
             self._set_play_button(True)
         except (EmbeddedPlayerError, OSError) as exc:
             self.status_label.setText(str(exc))
+
+    def _preview_edit_toggled(self, checked: bool) -> None:
+        if checked:
+            self.status_label.setText("Preview Edit ON — playback will automatically skip excluded sections.")
+        else:
+            self.status_label.setText("Preview Edit OFF — playing uncut source timeline.")
+
+    def _preview_edit_skip_target(self, pos: float) -> float | None:
+        """Return next kept timestamp to jump to when Preview Edit is ON, -1.0 to stop at end, or None."""
+        if not self.media or not self.preview_edit_checkbox.isChecked() or self._clip_preview_end is not None:
+            return None
+        keep = self.project.edl.retained_ranges(self.media.duration)
+        if not keep:
+            return None
+        for item in keep:
+            if item.start - 0.06 <= pos < item.end - 0.05:
+                return None
+            if item.start >= pos - 0.02:
+                return item.start
+        return -1.0
+
+    def _shuttle_back(self) -> None:
+        if not self.media or self.jobs.export_active:
+            return
+        self.rate_combo.setCurrentIndex(1)  # reset to 1x
+        self.keyboard_seek(-SEEK_STEP_SECONDS)
+
+    def _shuttle_forward(self) -> None:
+        if not self.media or self.jobs.export_active:
+            return
+        cur = self.rate_combo.currentIndex()
+        if self.player and self.player.loaded and self.player.is_playing():
+            nxt = min(self.rate_combo.count() - 1, max(1, cur + 1))
+            self.rate_combo.setCurrentIndex(nxt)
+            self.status_label.setText(f"Playback speed: {self.rate_combo.currentText()}")
+        else:
+            if cur < 1:
+                self.rate_combo.setCurrentIndex(1)
+            self.toggle_playback()
+
+    def split_range_at_playhead(self) -> None:
+        if not self.media or self.jobs.export_active:
+            return
+        pos = self.current_position
+        ranges = list(self.project.edl.ranges)
+        for idx, item in enumerate(ranges):
+            if item.start + 0.15 < pos < item.end - 0.15:
+                # Use a tiny sub-frame 4 ms seam (> 1 ms normalize merge tolerance) so both halves stay distinct
+                left_r = TimeRange(item.start, round(pos - 0.002, 3))
+                right_r = TimeRange(round(pos + 0.002, 3), item.end)
+                new_ranges = ranges[:idx] + [left_r, right_r] + ranges[idx + 1 :]
+                edl = self.project.edl.with_ranges(new_ranges, self.media.duration)
+                self.selected_range = idx + 1
+                self._apply_edl(edl, record_undo=True)
+                self.status_label.setText(f"Split range #{idx + 1} at {format_time(pos)}")
+                return
+        self.status_label.setText("Place the playhead inside a marked range to split it (S).")
+
+    def jump_range_boundary(self, direction: int) -> None:
+        if not self.media or self.jobs.export_active:
+            return
+        points = sorted({round(v, 3) for r in self.project.edl.ranges for v in (r.start, r.end)})
+        if not points:
+            return
+        tol = 0.05
+        if direction < 0:
+            cands = [p for p in points if p < self.current_position - tol]
+            if cands:
+                self.seek_to(cands[-1], smooth=True)
+        else:
+            cands = [p for p in points if p > self.current_position + tol]
+            if cands:
+                self.seek_to(cands[0], smooth=True)
+
+    def run_cut_silence(self) -> None:
+        if not self.media or self.jobs.export_active:
+            return
+        if not self.media.has_audio:
+            QMessageBox.information(self, APP_NAME, "This video has no audio track to detect silence.")
+            return
+        self.cut_silence_button.setEnabled(False)
+        self.status_label.setText("Detecting speech & silent dead air (offline Silero VAD)…")
+        self._silence_cut_token = self.jobs.start_silence_cut(self.media)
+
+    def _silence_cut_progress(self, token: int, frac: float, message: str) -> None:
+        if token != self._silence_cut_token:
+            return
+        self.status_label.setText(f"Cut Silence ({int(round(frac * 100))}%): {message}")
+
+    def _silence_cut_finished(self, token: int, payload: object) -> None:
+        if token != self._silence_cut_token:
+            return
+        self.cut_silence_button.setEnabled(True)
+        if not self.media:
+            return
+        try:
+            _dur, raw_spans = payload  # type: ignore[misc]
+        except Exception:
+            return
+        if not raw_spans:
+            self.status_label.setText("Cut Silence: no speech sections were detected.")
+            return
+        ranges = [TimeRange(float(a), float(b)) for a, b in raw_spans]
+        edl = EditDecisionList(remove_marked=False).with_ranges(ranges, self.media.duration)
+        self.remove_button.setChecked(False)
+        self.keep_button.setChecked(True)
+        self.mode_summary_label.setText("Keep marked")
+        self.selected_range = 0 if edl.ranges else -1
+        self._apply_edl(edl, record_undo=True, range_meta={})
+        kept = total_duration(edl.ranges)
+        saved_pct = max(0, min(99, int(round((1.0 - kept / max(self.media.duration, 0.001)) * 100))))
+        self.status_label.setText(
+            f"Cut Silence kept {len(edl.ranges)} speech section(s) • {format_time(kept)} ({saved_pct}% shorter) — Ctrl+Z to undo."
+        )
+
+    def _silence_cut_failed(self, token: int, message: str) -> None:
+        if token != self._silence_cut_token:
+            return
+        self.cut_silence_button.setEnabled(True)
+        self.status_label.setText(f"Cut Silence failed: {message}")
 
     def _resume_after_restart(self, target: float) -> None:
         if self.player:
@@ -1612,6 +2052,16 @@ class PremiumMainWindow(QMainWindow):
                     self.player.pause(True)
                     self._set_position(stop_at, seek_player=False, smooth=False)
                     self._set_play_button(False)
+                elif (time.monotonic() - self._last_preview_skip_wallclock) >= 0.45:
+                    skip_to = self._preview_edit_skip_target(value)
+                    if skip_to is not None:
+                        self._last_preview_skip_wallclock = time.monotonic()
+                        if skip_to < 0:
+                            self.player.pause(True)
+                            self._set_play_button(False)
+                            self.status_label.setText("Preview Edit reached the end of retained clips.")
+                        else:
+                            self._set_position(skip_to, seek_player=True, smooth=False)
             elif self.player.state() != 1:
                 self._set_play_button(False)
                 if self._clip_preview_end is not None and self.player.state() in {5, 6}:
@@ -1947,10 +2397,22 @@ class PremiumMainWindow(QMainWindow):
     def _range_selection_changed(self) -> None:
         rows = sorted({item.row() for item in self.range_table.selectedItems()})
         self.selected_range = rows[0] if rows else -1
-        self.timeline.set_ranges(self.project.edl.ranges, self.project.edl.remove_marked, self.selected_range)
+        self.timeline.set_ranges(self.project.edl.ranges, self.project.edl.remove_marked, self.selected_range, self.project.range_meta)
+        self._update_selection_hint(rows)
         self.delete_button.setEnabled(
             bool(self.media) and not self.jobs.export_active and (bool(rows) or 0 <= self.selected_range < len(self.project.edl.ranges))
         )
+
+    def _update_selection_hint(self, rows: Sequence[int]) -> None:
+        if not hasattr(self, "selection_hint_label"):
+            return
+        count = len(rows)
+        if count <= 0:
+            self.selection_hint_label.setText("")
+        elif count == 1:
+            self.selection_hint_label.setText(f"#{rows[0] + 1} selected")
+        else:
+            self.selection_hint_label.setText(f"{count} selected")
 
     def _timeline_range_selected(self, index: int) -> None:
         self.selected_range = index
@@ -2045,6 +2507,13 @@ class PremiumMainWindow(QMainWindow):
         self.range_table.blockSignals(True)
         self.range_table.setRowCount(len(ranges))
         range_meta = self.project.range_meta or {}
+        idx_font = QFont("Segoe UI")
+        idx_font.setPointSizeF(8.0)
+        time_font = QFont("Consolas")
+        time_font.setPointSizeF(8.5)
+        idx_color = QColor("#6f839e")
+        time_color = QColor("#e5eef9")
+        len_color = QColor("#96abc6")
         for row, item in enumerate(ranges):
             values = (str(row + 1), format_time(item.start), format_time(item.end), format_time(item.duration))
             meta = range_meta.get(f"{item.start:.3f}-{item.end:.3f}")
@@ -2059,20 +2528,34 @@ class PremiumMainWindow(QMainWindow):
             for column, value in enumerate(values):
                 cell = QTableWidgetItem(value)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if column == 0:
+                    cell.setFont(idx_font)
+                    cell.setForeground(idx_color)
+                elif column == 3:
+                    cell.setFont(time_font)
+                    cell.setForeground(len_color)
+                else:
+                    cell.setFont(time_font)
+                    cell.setForeground(time_color)
                 if tooltip:
                     cell.setToolTip(tooltip)
                 self.range_table.setItem(row, column, cell)
         if 0 <= self.selected_range < len(ranges):
             self.range_table.selectRow(self.selected_range)
+            self._update_selection_hint([self.selected_range])
         else:
             self.range_table.clearSelection()
+            self._update_selection_hint([])
         self.range_table.blockSignals(False)
         action = "removed" if self.project.edl.remove_marked else "kept"
-        self.range_summary.setText(f"{len(ranges)} ranges • {format_time(total_duration(ranges))} {action}")
+        if ranges:
+            self.range_summary.setText(f"{len(ranges)} ranges · {format_time(total_duration(ranges))} {action}")
+        else:
+            self.range_summary.setText("0 ranges")
         self.remove_button.setChecked(self.project.edl.remove_marked)
         self.keep_button.setChecked(not self.project.edl.remove_marked)
         self.mode_summary_label.setText("Remove marked" if self.project.edl.remove_marked else "Keep marked")
-        self.timeline.set_ranges(ranges, self.project.edl.remove_marked, self.selected_range)
+        self.timeline.set_ranges(ranges, self.project.edl.remove_marked, self.selected_range, self.project.range_meta)
         self._sync_seeker_overlays()
         can_edit = bool(self.media) and not self.jobs.export_active
         self.undo_button.setEnabled(bool(self.undo_stack) and can_edit)
@@ -2153,16 +2636,64 @@ class PremiumMainWindow(QMainWindow):
         self.analyze_button.setEnabled(True)
         self.status_label.setText(message)
 
+    def _relayout_sidebar(self) -> None:
+        for widget in (
+            getattr(self, "export_options_panel", None),
+            getattr(self, "_plan_box", None),
+            getattr(self, "_stream_card", None),
+            getattr(self, "_export_card", None),
+            getattr(self, "_right_panel", None),
+        ):
+            if widget is None:
+                continue
+            layout = widget.layout()
+            if layout is not None:
+                layout.invalidate()
+                layout.activate()
+            widget.updateGeometry()
+
+    def _toggle_streams_drawer(self, expanded: bool) -> None:
+        self.stream_table.setVisible(expanded)
+        self._sync_streams_toggle_label()
+        self._relayout_sidebar()
+
+    def _sync_streams_toggle_label(self) -> None:
+        if not hasattr(self, "streams_toggle_button"):
+            return
+        arrow = "▼" if self.streams_toggle_button.isChecked() else "►"
+        count = self.stream_table.rowCount()
+        suffix = f" ({count})" if count > 0 else ""
+        self.streams_toggle_button.setText(f"{arrow} Streams{suffix}")
+
+    def _toggle_export_options(self, expanded: bool) -> None:
+        self.export_options_panel.setVisible(expanded)
+        self._sync_export_options_toggle_label()
+        self._relayout_sidebar()
+
+    def _sync_export_options_toggle_label(self) -> None:
+        if not hasattr(self, "export_options_toggle"):
+            return
+        arrow = "▼" if self.export_options_toggle.isChecked() else "►"
+        marker = " •" if self.deep_validation.isChecked() else ""
+        self.export_options_toggle.setText(f"Options{marker} {arrow}")
+
     def _refresh_streams(self, selected_mode: str | None = None, realigned_audio: bool = False) -> None:
         if not self.media:
             self.stream_table.setRowCount(0)
+            self.stream_table.setFixedHeight(68)
             self.stream_note.setText("No source")
+            self._sync_streams_toggle_label()
             return
         streams = self.media.streams
         self.stream_table.setRowCount(len(streams))
+        visible_rows = min(max(len(streams), 1), 4)
+        self.stream_table.setFixedHeight(24 + visible_rows * 22)
         rendered = selected_mode not in {None, "Fast Copy"}
         primary_video_seen = False
         dropped = 0
+        muted_col = QColor("#8ea3bd")
+        drop_col = QColor("#d48a94")
+        reenc_col = QColor("#cfa667")
         for row, stream in enumerate(streams):
             keep = True
             if rendered:
@@ -2183,6 +2714,13 @@ class PremiumMainWindow(QMainWindow):
             for column, value in enumerate((stream.codec_type.title(), stream.codec_name.upper(), language, action)):
                 cell = QTableWidgetItem(value)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if column == 3:
+                    if action == "Drop":
+                        cell.setForeground(drop_col)
+                    elif action == "Re-encode":
+                        cell.setForeground(reenc_col)
+                    else:
+                        cell.setForeground(muted_col)
                 self.stream_table.setItem(row, column, cell)
         if realigned_audio:
             self.stream_note.setText("Video copied; audio re-encoded for sync")
@@ -2192,6 +2730,7 @@ class PremiumMainWindow(QMainWindow):
             self.stream_note.setText("Primary streams rendered")
         else:
             self.stream_note.setText("All streams preserved")
+        self._sync_streams_toggle_label()
 
     # ------------------------------- export ------------------------------
 
@@ -2200,7 +2739,9 @@ class PremiumMainWindow(QMainWindow):
             mode=str(self.export_mode_combo.currentData()),
             hardware_preference=str(self.encoder_combo.currentData()),
             deep_validation=self.deep_validation.isChecked(),
+            join_transition=str(self.transition_combo.currentData() or "clean"),
         ))
+        self._sync_export_options_toggle_label()
         self._refresh_export_plan()
         self._schedule_autosave()
 
@@ -2225,37 +2766,97 @@ class PremiumMainWindow(QMainWindow):
 
     def _refresh_export_plan(self) -> None:
         if not self.media:
+            self.plan_label.setText("Open a video to begin.")
+            self.plan_warning_label.hide()
+            self.export_detail_label.clear()
+            self.export_detail_label.hide()
+            self._relayout_sidebar()
             return
         keep = self.project.edl.retained_ranges(self.media.duration)
         if not keep:
-            self.plan_label.setText("No video remains after the current edit list.")
+            if not self.project.edl.remove_marked and not self.project.edl.ranges:
+                self.plan_label.setText("Mark ranges to keep before exporting.")
+            else:
+                self.plan_label.setText("No video remains after current edits.")
+            self.plan_warning_label.hide()
+            self.export_detail_label.clear()
+            self.export_detail_label.hide()
             self.export_button.setEnabled(False)
+            self._relayout_sidebar()
             return
         self.export_button.setEnabled(not self.jobs.export_active)
         if not self.keyframes:
-            self.plan_label.setText(f"Retained {format_time(total_duration(keep))} • analyzing keyframes…")
+            self.plan_label.setText(f"Retained {format_time(total_duration(keep))} · analyzing keyframes…")
+            self.plan_warning_label.hide()
+            self.export_detail_label.clear()
+            self.export_detail_label.hide()
             self._refresh_streams(None)
+            self._relayout_sidebar()
             return
         output = self.output_edit.text().strip() or self.project.output or self.media.path
+        transition = str(self.transition_combo.currentData() or "clean")
         try:
-            plan = build_export_plan(self.media, keep, str(self.export_mode_combo.currentData()), self.keyframes, output)
+            plan = build_export_plan(
+                self.media, keep, str(self.export_mode_combo.currentData()), self.keyframes, output,
+                join_transition=transition,
+            )
             realigned_audio = any("audio is re-encoded" in warning.lower() for warning in plan.warnings)
             detail = {
                 "Fast Copy": "stream copy • no video generation",
                 "GOP-Edge Smart Render": "only cut-edge GOPs re-encoded",
-                "Accurate Same-Format": "frame accurate • source video codec recreated",
+                "Accurate Same-Format": "frame accurate • source-matched bitrate",
             }.get(plan.selected_mode, plan.description)
             if realigned_audio:
                 detail = "video copied • audio re-encoded for sync"
+            eff_trans = transition if plan.selected_mode == "Accurate Same-Format" and len(plan.working_ranges) > 1 else "clean"
+            trans_note = {
+                "dip_black": " · dip to black",
+                "cross_dissolve": " · cross-dissolve",
+            }.get(eff_trans, "")
             hardware = available_hardware_encoders(self.tools, self.media)
-            gpu_text = f" • GPU: {', '.join(hardware)}" if hardware and plan.selected_mode == "Accurate Same-Format" else ""
-            warning = f"\n{plan.warnings[0]}" if plan.warnings else ""
-            self.plan_label.setText(
-                f"{plan.selected_mode} • {detail} • {format_time(total_duration(plan.working_ranges))}{gpu_text}{warning}"
-            )
+            gpu_short = f" · GPU ({hardware[0]})" if hardware and plan.selected_mode == "Accurate Same-Format" else ""
+            gpu_full = f" • GPU: {', '.join(hardware)}" if hardware and plan.selected_mode == "Accurate Same-Format" else ""
+            out_dur = planned_output_duration(plan.working_ranges, eff_trans)
+            size_short = ""
+            size_full = ""
+            if self.media.size > 0 and self.media.duration > 0 and out_dur > 0:
+                ratio = min(1.0, max(0.0, out_dur / self.media.duration))
+                est_mb = (self.media.size * ratio) / (1024.0 * 1024.0)
+                est_str = f"~{est_mb / 1024.0:.2f} GB" if est_mb >= 1024.0 else (f"~{est_mb:.0f} MB" if est_mb >= 10.0 else f"~{est_mb:.1f} MB")
+                saved_pct = max(0, min(99, int(round((1.0 - ratio) * 100))))
+                size_short = f" · {est_str}"
+                size_full = f" • Est. {est_str} ({saved_pct}% smaller)"
+            compact_summary = f"{plan.selected_mode} · {format_time(out_dur)}{size_short}{trans_note}{gpu_short}"
+            full_detail = f"{plan.selected_mode} • {detail}{trans_note.replace(' · ', ' • ')} • {format_time(out_dur)}{size_full}{gpu_full}"
+            extra_lines = [detail]
+            if size_full:
+                extra_lines.append(size_full.lstrip(" • "))
+            if hardware and plan.selected_mode == "Accurate Same-Format":
+                extra_lines.append(f"GPU encoders: {', '.join(hardware)}")
+            if plan.warnings:
+                warning_text = plan.warnings[0]
+                self.plan_warning_label.setText(f"Note: {warning_text}")
+                self.plan_warning_label.setToolTip(warning_text)
+                self.plan_warning_label.show()
+                extra_lines.append(f"Note: {warning_text}")
+                full_tooltip = f"{full_detail}\n\n{warning_text}"
+            else:
+                self.plan_warning_label.setText("")
+                self.plan_warning_label.hide()
+                full_tooltip = full_detail
+            self.plan_label.setText(compact_summary)
+            self.plan_label.setToolTip(full_tooltip)
+            drawer_text = "\n".join(extra_lines)
+            self.export_detail_label.setText(drawer_text)
+            self.export_detail_label.setVisible(bool(drawer_text))
             self._refresh_streams(plan.selected_mode, realigned_audio)
+            self._relayout_sidebar()
         except VideoEngineError as exc:
             self.plan_label.setText(str(exc))
+            self.plan_warning_label.hide()
+            self.export_detail_label.clear()
+            self.export_detail_label.hide()
+            self._relayout_sidebar()
 
     def start_export(self) -> None:
         self.video_surface.setFocus()
@@ -2281,6 +2882,22 @@ class PremiumMainWindow(QMainWindow):
         if not self.keyframes:
             self.status_label.setText("Smart analysis is still running. Export will be available when indexing finishes.")
             return
+        chapter_titles: list[str] = []
+        meta_map = self.project.range_meta if isinstance(self.project.range_meta, dict) else {}
+        for idx_k, item in enumerate(keep, 1):
+            key = f"{item.start:.3f}-{item.end:.3f}"
+            entry = meta_map.get(key)
+            title = ""
+            if isinstance(entry, dict):
+                kws = ", ".join(str(k) for k in (entry.get("keywords") or ()) if k)
+                sent = str(entry.get("sentence") or "").strip()
+                if kws and sent:
+                    title = f"{kws}: {sent[:55]}"
+                elif kws:
+                    title = kws
+                elif sent:
+                    title = sent[:60]
+            chapter_titles.append(title or f"Clip {idx_k} ({format_time(item.start, with_ms=False)})")
         snapshot = ExportJobSnapshot.create(
             self.media,
             keep,
@@ -2289,6 +2906,8 @@ class PremiumMainWindow(QMainWindow):
             self.keyframes,
             str(self.encoder_combo.currentData()),
             self.deep_validation.isChecked(),
+            join_transition=str(self.transition_combo.currentData() or "clean"),
+            chapter_titles=chapter_titles,
         )
         self.project = replace(self.project, output=str(output_path))
         self.output_edit.setText(str(output_path))
@@ -2301,8 +2920,10 @@ class PremiumMainWindow(QMainWindow):
             widget.setEnabled(not active)
         self.play_button.setEnabled(True)
         self.volume_slider.setEnabled(True)
+        self.export_button.setVisible(not active)
         self.export_progress.setVisible(active)
         self.cancel_export_button.setVisible(active)
+        self._relayout_sidebar()
         if self._keyword_dialog is not None:
             self._keyword_dialog.set_export_active(active)
         if self._batch_dialog is not None:
@@ -2446,7 +3067,11 @@ class PremiumMainWindow(QMainWindow):
         if self._keyword_dialog is not None:
             self._keyword_dialog.set_existing_range_count(len(self.project.edl.ranges))
             self._keyword_dialog.set_export_active(self.jobs.export_active)
-            self._keyword_dialog.show()
+            if self._keyword_dialog.isMinimized():
+                self._keyword_dialog.showNormal()
+            else:
+                self._keyword_dialog.show()
+            self._keyword_dialog.fit_to_available_screen(use_preferred=False, center=False)
             self._keyword_dialog.raise_()
             self._keyword_dialog.activateWindow()
             self._keyword_dialog.keywords_edit.setFocus()
@@ -2576,18 +3201,24 @@ class PremiumMainWindow(QMainWindow):
             if initial_paths:
                 self._batch_dialog.add_paths(initial_paths)
             self._batch_dialog.set_main_export_active(self.jobs.export_active)
-            self._batch_dialog.show()
+            if self._batch_dialog.isMinimized():
+                self._batch_dialog.showNormal()
+            else:
+                self._batch_dialog.show()
+            self._batch_dialog.fit_to_available_screen(use_preferred=False, center=False)
             self._batch_dialog.raise_()
             self._batch_dialog.activateWindow()
             return
 
         default_mode = str(self.export_mode_combo.currentData() or "Smart Auto")
         default_hw = str(self.encoder_combo.currentData() or "auto")
+        default_transition = str(self.transition_combo.currentData() or "clean")
         dlg = BatchKeywordDialog(
             parent=self,
             initial_paths=initial_paths or (),
             default_export_mode=default_mode,
             default_hardware_preference=default_hw,
+            default_join_transition=default_transition,
         )
         dlg.set_main_export_active(self.jobs.export_active)
         dlg.startBatchRequested.connect(self._start_batch_keyword_export)
@@ -2629,8 +3260,9 @@ class PremiumMainWindow(QMainWindow):
             export_trimmed_video=export_trimmed_video,
             export_mode=export_mode,
             hardware_preference=hardware_preference,
-            deep_validation=self.deep_validation_checkbox.isChecked() if hasattr(self, "deep_validation_checkbox") else False,
+            deep_validation=self.deep_validation.isChecked(),
             force_rescan=force_rescan,
+            join_transition=getattr(settings, "join_transition", "clean"),
         )
 
     def _batch_state_changed(self, active: bool) -> None:
@@ -2641,15 +3273,19 @@ class PremiumMainWindow(QMainWindow):
     def _batch_item_progress(self, token: int, item_idx: int, total: int, frac: float, message: str) -> None:
         if token != self._batch_token:
             return
-        self.status_label.setText(f"Batch [{item_idx + 1}/{total}] {message}")
         if self._batch_dialog is not None:
             self._batch_dialog.on_item_progress(item_idx, total, frac, message)
+            self.status_label.setText(f"Batch: {self._batch_dialog.status_label.text()}")
+        else:
+            self.status_label.setText(f"Batch [{item_idx + 1}/{total}] {message}")
 
     def _batch_item_finished(self, token: int, item_idx: int, result) -> None:
         if token != self._batch_token:
             return
         if self._batch_dialog is not None:
             self._batch_dialog.on_item_finished(item_idx, result)
+            if self.jobs.batch_active:
+                self.status_label.setText(f"Batch: {self._batch_dialog.status_label.text()}")
 
     def _batch_finished(self, token: int, summary) -> None:
         if token != self._batch_token:
@@ -2718,10 +3354,16 @@ class PremiumMainWindow(QMainWindow):
         if screen is None:
             return
         available = screen.availableGeometry()
-        width = min(max(self.width(), self.minimumWidth()), available.width())
-        height = min(max(self.height(), self.minimumHeight()), available.height())
-        x = min(max(frame.x(), available.left()), available.right() - width + 1)
-        y = min(max(frame.y(), available.top()), available.bottom() - height + 1)
+        frame_w = max(0, frame.width() - self.width())
+        frame_h = max(0, frame.height() - self.height())
+        max_client_w = max(self.minimumWidth(), available.width() - frame_w)
+        max_client_h = max(self.minimumHeight(), available.height() - frame_h)
+        width = min(max(self.width(), self.minimumWidth()), max_client_w)
+        height = min(max(self.height(), self.minimumHeight()), max_client_h)
+        total_w = width + frame_w
+        total_h = height + frame_h
+        x = min(max(frame.x(), available.left()), max(available.left(), available.right() - total_w + 1))
+        y = min(max(frame.y(), available.top()), max(available.top(), available.bottom() - total_h + 1))
         self.resize(width, height)
         self.move(x, y)
 
@@ -2792,6 +3434,10 @@ class PremiumMainWindow(QMainWindow):
         if self.player:
             self.player.close()
             self.player = None
+        try:
+            self.jobs.pool.waitForDone(1500)
+        except Exception:
+            pass
         event.accept()
 
 
